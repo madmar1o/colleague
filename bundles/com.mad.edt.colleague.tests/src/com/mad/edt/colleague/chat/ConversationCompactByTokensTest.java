@@ -1,4 +1,4 @@
-﻿package com.mad.edt.colleague.chat;
+package com.mad.edt.colleague.chat;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;

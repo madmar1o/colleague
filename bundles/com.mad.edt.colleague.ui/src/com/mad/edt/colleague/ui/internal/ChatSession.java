@@ -9,6 +9,7 @@ import com.mad.edt.colleague.llm.CancellationFlag;
 import com.mad.edt.colleague.llm.ChatMessage;
 import com.mad.edt.colleague.llm.ILLMProvider;
 import com.mad.edt.colleague.llm.LLMException;
+import com.mad.edt.colleague.llm.ProviderSummarizer;
 
 /**
  * UI-side handle onto one contact's conversation. The conversation rules -
@@ -25,7 +26,8 @@ public final class ChatSession {
      * @param theSystemPrompt assistant role instructions, may be {@code null}
      */
     public ChatSession(final ILLMProvider theProvider, final String theSystemPrompt) {
-        conversation = new Conversation(theProvider, theSystemPrompt);
+        conversation = new Conversation(theProvider, theSystemPrompt,
+            new ProviderSummarizer(theProvider));
     }
 
     /**
