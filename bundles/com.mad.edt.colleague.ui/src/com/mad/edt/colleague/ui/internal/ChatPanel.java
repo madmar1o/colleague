@@ -172,7 +172,6 @@ public final class ChatPanel {
     private String ourCachedQuestion = "";
     /** question staged for a chat page that has not announced itself yet. */
     private final PendingInputFill ourPendingFill = new PendingInputFill();
-    private boolean ourBusy;
     private boolean ourPageProofDone;
     private final TurnController ourTurns = new TurnController();
     private Job ourQuestionJob;
@@ -1085,13 +1084,13 @@ public final class ChatPanel {
          */
         private void continueAgent() {
             final List<ChatMessage> conversation = ourInterruptedConversation;
-            if(ourBusy || conversation.isEmpty() || ourBridge == null || !ourBridge.isReady()) {
+            if(ourTurns.isBusy() || conversation.isEmpty() || ourBridge == null
+                || !ourBridge.isReady()) {
                 return;
             }
             // the continuation owns the exchange from here: a fresh interruption
             // re-arms the offer, a completed answer clears it in runAgent
             ourInterruptedConversation = List.of();
-            ourBusy = true;
             final TurnController.Turn turn = ourTurns.startTurn();
             final JsonObject busyOn = new JsonObject();
             busyOn.addProperty("busy", Boolean.TRUE);
@@ -1142,7 +1141,9 @@ public final class ChatPanel {
                     // status so it cannot leak into the next pooled worker run
                     Thread.interrupted();
                 }
-                ourBusy = false;
+                if(ourTurns.isCurrent(theTurn)) {
+                    ourTurns.finishTurn();
+                }
                 Display.getDefault().asyncExec(() -> {
                     if(ourBridge != null && ourBridge.isReady() && !ourRoot.isDisposed()) {
                         final JsonObject busyOff = new JsonObject();
@@ -1497,7 +1498,7 @@ public final class ChatPanel {
      */
     private void sendQuestion(final String theQuestion) {
         final String question = theQuestion == null ? "" : theQuestion.trim();
-        if(question.isEmpty() || ourBusy) {
+        if(question.isEmpty() || ourTurns.isBusy()) {
             return;
         }
         // a slash line naming a loaded command is expanded into its prompt
@@ -1517,7 +1518,6 @@ public final class ChatPanel {
         } else {
             echoInTextEditor(question, context, editMode);
         }
-        ourBusy = true;
         final TurnController.Turn turn = ourTurns.startTurn();
         if(ourAskButton != null && !ourAskButton.isDisposed()) {
             ourAskButton.setEnabled(false);
@@ -1632,7 +1632,7 @@ public final class ChatPanel {
         } catch (final Exception ex) {
             return handleQuestionFailure(ex, theTurn, theBrowser);
         } finally {
-            finishQuestionTurn(theBrowser);
+            finishQuestionTurn(theTurn, theBrowser);
         }
     }
 
@@ -1808,16 +1808,22 @@ public final class ChatPanel {
      * Releases the panel after a question turn: leaves the generator gate,
      * clears the stop interrupt of this worker and re-enables the input.
      *
+     * @param theTurn the turn this worker owns; a turn already released by
+     *   {@link TurnController#abortTurn()} needs no finishing here, and a turn
+     *   replaced by a newer question must not clear the new turn's busy flag
      * @param theBrowser whether the chat page receives the events
      */
-    private void finishQuestionTurn(final boolean theBrowser) {
+    private void finishQuestionTurn(final TurnController.Turn theTurn,
+        final boolean theBrowser) {
         GeneratorGate.GLOBAL.leave();
         if(Thread.currentThread().isInterrupted()) {
             // the stop interrupt belongs to this turn only: clear its
             // status so it cannot leak into the next pooled worker run
             Thread.interrupted();
         }
-        ourBusy = false;
+        if(ourTurns.isCurrent(theTurn)) {
+            ourTurns.finishTurn();
+        }
         Display.getDefault().asyncExec(() -> {
             if(ourAskButton != null && !ourAskButton.isDisposed()) {
                 ourAskButton.setEnabled(true);
@@ -2242,7 +2248,8 @@ public final class ChatPanel {
      * background without further visible effects.
      */
     private void stopGeneration() {
-        if(!ourBusy || ourQuestionJob == null || ourQuestionJob.getState() == Job.NONE) {
+        if(!ourTurns.isBusy() || ourQuestionJob == null
+            || ourQuestionJob.getState() == Job.NONE) {
             return;
         }
         ourTurns.abortTurn();
@@ -2256,7 +2263,7 @@ public final class ChatPanel {
     }
 
     private void registerEscape() {
-        if(ourBusy) {
+        if(ourTurns.isBusy()) {
             // mid-generation ESC means "stop the answer", never the edit
             // pair: arming write tools under a user who is trying to halt
             // generation is the one thing this gesture must not do
@@ -2294,7 +2301,7 @@ public final class ChatPanel {
      */
     public static boolean anyBusy() {
         for(final ChatPanel panel : OUR_PANELS) {
-            if(panel.ourBusy) {
+            if(panel.ourTurns.isBusy()) {
                 return true;
             }
         }

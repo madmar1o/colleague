@@ -56,6 +56,20 @@ public final class TurnController {
         return turn;
     }
 
+    /**
+     * Ends the running turn once its worker has unwound, so the next question
+     * is accepted. A turn already stopped by {@link #abortTurn()} is finished
+     * there and needs no call here.
+     */
+    public synchronized void finishTurn() {
+        myCurrentTurn = null;
+    }
+
+    /** @return whether a question owns the chat right now */
+    public synchronized boolean isBusy() {
+        return myCurrentTurn != null;
+    }
+
     /** Binds the thread running this turn so a stop can interrupt it. */
     public synchronized void attachWorker(final Turn theTurn, final Thread theWorker) {
         if(myCurrentTurn == theTurn) {
@@ -66,7 +80,10 @@ public final class TurnController {
     /**
      * Requests the stop of the running turn: the providers notice the latch
      * between streamed frames and the worker is interrupted out of blocking
-     * waits.
+     * waits. The turn stops owning the chat at once, so the next question is
+     * accepted while the old worker still unwinds from a socket read; its
+     * late results fall out at {@link #isCurrent} instead of holding the page
+     * locked for the whole read timeout.
      *
      * @return {@code false} when there is no running turn to stop
      */
@@ -77,6 +94,7 @@ public final class TurnController {
         }
         myAborted = true;
         myAbortAtMs = System.currentTimeMillis();
+        myCurrentTurn = null;
         turn.cancellation().cancel();
         turn.interruptWorker();
         return true;
