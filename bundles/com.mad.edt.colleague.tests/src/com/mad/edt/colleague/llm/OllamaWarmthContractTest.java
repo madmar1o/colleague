@@ -1,4 +1,4 @@
-﻿package com.mad.edt.colleague.llm;
+package com.mad.edt.colleague.llm;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.DisplayName;

@@ -49,14 +49,14 @@ function Write-SourcesArgFile {
 
 $coreCp = Write-CpArgFile 'quicktest_cp_core.txt' $cpText
 $coreSrc = Write-SourcesArgFile 'quicktest_core_sources.txt' 'bundles\com.mad.edt.colleague\src'
-& javac -nowarn -encoding UTF-8 -d "$out\classes" "@$coreCp" "@$coreSrc" 2>&1 | Select-Object -First 20
+& javac -nowarn -encoding UTF-8 -d "$out\classes" "@$coreCp" "@$coreSrc" 2>&1
 if ($LASTEXITCODE -ne 0) { throw 'core compile failed' }
 
 $testRoot = 'bundles\com.mad.edt.colleague.tests\src'
 $testDir = if ($ChatOnly) { "$testRoot\com\mad\edt\colleague\chat" } else { $testRoot }
 $testCp = Write-CpArgFile 'quicktest_cp_test.txt' ($cpText + ';' + $out + '\classes')
 $testSrc = Write-SourcesArgFile 'quicktest_test_sources.txt' $testDir
-& javac -nowarn -encoding UTF-8 -d "$out\test-classes" "@$testCp" "@$testSrc" 2>&1 | Select-Object -First 20
+& javac -nowarn -encoding UTF-8 -d "$out\test-classes" "@$testCp" "@$testSrc" 2>&1
 if ($LASTEXITCODE -ne 0) { throw 'test compile failed' }
 
 # Non-Java resources the tests read from the classpath (canonical case tables).
