@@ -78,6 +78,11 @@ public final class ProviderDocument {
         if(storedWindow != ProviderConfig.defaultContextWindowTokens(theConfig.getType())) {
             json.addProperty("contextWindowTokens", Integer.valueOf(storedWindow));
         }
+        // the idle budget only matters when the user moved it off the default
+        final int idleMs = theConfig.getStreamIdleTimeoutMs();
+        if(idleMs != ProviderConfig.DEFAULT_STREAM_IDLE_MS) {
+            json.addProperty("streamIdleTimeoutMs", Integer.valueOf(idleMs));
+        }
         return json;
     }
 
@@ -97,6 +102,10 @@ public final class ProviderDocument {
             final JsonElement window = theJson.get("contextWindowTokens");
             if(window != null && window.isJsonPrimitive() && window.getAsJsonPrimitive().isNumber()) {
                 builder.contextWindowTokens(window.getAsInt());
+            }
+            final JsonElement idle = theJson.get("streamIdleTimeoutMs");
+            if(idle != null && idle.isJsonPrimitive() && idle.getAsJsonPrimitive().isNumber()) {
+                builder.streamIdleTimeoutMs(idle.getAsInt());
             }
             return builder.build();
         } catch (final IllegalArgumentException ex) {

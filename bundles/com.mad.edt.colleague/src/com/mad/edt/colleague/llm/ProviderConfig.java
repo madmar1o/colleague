@@ -45,6 +45,15 @@ public final class ProviderConfig {
      */
     public static final int MAX_USER_CONTEXT_TOKENS = 131_072;
 
+    /**
+     * How long a streaming endpoint may stay silent between two consecutive
+     * frames before its connection is released. The header budget of
+     * {@code readTimeoutMs} says nothing about a connection that dies
+     * mid-answer: without this guard the read loop waits forever on a gateway
+     * that stopped sending, holding the chat turn busy.
+     */
+    public static final int DEFAULT_STREAM_IDLE_MS = 60_000;
+
     private final String id;
     private final LLMProviderType type;
     private final String baseUrl;
@@ -52,6 +61,7 @@ public final class ProviderConfig {
     private final String defaultModel;
     private final int connectTimeoutMs;
     private final int readTimeoutMs;
+    private final int streamIdleTimeoutMs;
     private final String keepAlive;
     private final int contextWindowTokens;
 
@@ -69,6 +79,7 @@ public final class ProviderConfig {
         defaultModel = theBuilder.defaultModel;
         connectTimeoutMs = theBuilder.connectTimeoutMs;
         readTimeoutMs = theBuilder.readTimeoutMs;
+        streamIdleTimeoutMs = theBuilder.streamIdleTimeoutMs;
         keepAlive = theBuilder.keepAlive;
         contextWindowTokens = theBuilder.contextWindowTokens;
     }
@@ -120,6 +131,14 @@ public final class ProviderConfig {
      */
     public int getReadTimeoutMs() {
         return readTimeoutMs;
+    }
+
+    /**
+     * @return allowed silence between two streamed frames in milliseconds;
+     *         a non-positive value disables the stream watchdog
+     */
+    public int getStreamIdleTimeoutMs() {
+        return streamIdleTimeoutMs;
     }
 
     /**
@@ -270,6 +289,7 @@ public final class ProviderConfig {
         private String defaultModel;
         private int connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS;
         private int readTimeoutMs = DEFAULT_READ_TIMEOUT_MS;
+        private int streamIdleTimeoutMs = DEFAULT_STREAM_IDLE_MS;
         private String keepAlive;
         private int contextWindowTokens;
 
@@ -327,6 +347,16 @@ public final class ProviderConfig {
          */
         public Builder readTimeoutMs(final int theTimeoutMs) {
             readTimeoutMs = theTimeoutMs;
+            return this;
+        }
+
+        /**
+         * @param theIdleMs allowed silence between two streamed frames in
+         *        milliseconds; a non-positive value disables the watchdog
+         * @return this builder
+         */
+        public Builder streamIdleTimeoutMs(final int theIdleMs) {
+            streamIdleTimeoutMs = theIdleMs;
             return this;
         }
 
