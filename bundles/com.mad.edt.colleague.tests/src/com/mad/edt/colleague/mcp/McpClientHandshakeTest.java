@@ -47,8 +47,15 @@ class McpClientHandshakeTest {
         final List<String> methods = Collections.synchronizedList(new ArrayList<>());
         private final ServerSocket socket;
         private final AtomicBoolean running = new AtomicBoolean(true);
+        /** Session the fake issues on initialize and demands on every later call. */
+        private final String issuedSession;
 
         FakeHttpServer() throws IOException {
+            this(null);
+        }
+
+        FakeHttpServer(final String theIssuedSession) throws IOException {
+            issuedSession = theIssuedSession;
             socket = new ServerSocket();
             socket.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
             final Thread acceptor = new Thread(this::acceptLoop, "mcp-fake-http");
@@ -104,9 +111,13 @@ class McpClientHandshakeTest {
                 }
             }
             int contentLength = 0;
+            String receivedSession = null;
             for(final String line : head.toString().split("\r\n")) {
-                if(line.toLowerCase().startsWith("content-length:")) {
+                final String lower = line.toLowerCase();
+                if(lower.startsWith("content-length:")) {
                     contentLength = Integer.parseInt(line.substring(15).trim());
+                } else if(lower.startsWith("mcp-session-id:")) {
+                    receivedSession = line.substring(15).trim();
                 }
             }
             final byte[] bodyBytes = new byte[contentLength];
@@ -116,6 +127,20 @@ class McpClientHandshakeTest {
             final String id = between(request, "\"id\":", ",");
             if(!id.isEmpty()) {
                 methods.add(method);
+            }
+            final OutputStream out = theClient.getOutputStream();
+            if(issuedSession != null && !INITIALIZE.equals(method)
+                && !issuedSession.equals(receivedSession)) {
+                final byte[] refusal = ("{\"jsonrpc\":\"2.0\",\"id\":"
+                    + (id.isEmpty() ? "null" : id) + ",\"error\":{\"code\":-32600,"
+                    + "\"message\":\"Missing MCP-Session-Id header\"}}")
+                    .getBytes(StandardCharsets.UTF_8);
+                out.write(("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n"
+                    + "Content-Length: " + refusal.length + "\r\nConnection: close\r\n\r\n")
+                    .getBytes(StandardCharsets.US_ASCII));
+                out.write(refusal);
+                out.flush();
+                return;
             }
             final String result;
             if(INITIALIZE.equals(method)) {
@@ -140,8 +165,10 @@ class McpClientHandshakeTest {
                 body = "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" + result + "}";
             }
             final byte[] payload = body.getBytes(StandardCharsets.UTF_8);
-            final OutputStream out = theClient.getOutputStream();
+            final String sessionHeader = INITIALIZE.equals(method) && issuedSession != null
+                ? "Mcp-Session-Id: " + issuedSession + "\r\n" : "";
             out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                + sessionHeader
                 + "Content-Length: " + payload.length + "\r\nConnection: close\r\n\r\n")
                 .getBytes(StandardCharsets.US_ASCII));
             out.write(payload);
@@ -317,6 +344,22 @@ class McpClientHandshakeTest {
             Assertions.assertTrue(fake.methods.contains(TOOLS_CALL));
             Assertions.assertTrue(failure.getMessage().contains("unknown method"),
                 failure.getMessage());
+        }
+    }
+
+    @Test
+    @DisplayName("the session id issued on initialize is sent back on every later request")
+    void sessionIssuedOnInitializeIsReused() throws Exception {
+        try (FakeHttpServer fake = new FakeHttpServer("sess-42");
+            McpClient client = new McpClient(
+                new McpServerConfig("srv", null, fake.url(), true))) {
+            final List<McpToolInfo> tools = client.discover();
+            Assertions.assertEquals(1, tools.size(),
+                "listing must survive a server that demands the session header");
+            Assertions.assertEquals("echo: hello", client.call(TOOL_NAME, null),
+                "the call must carry the session id the initialize answer handed out");
+            Assertions.assertEquals(List.of(INITIALIZE, TOOLS_LIST, TOOLS_CALL),
+                fake.methods);
         }
     }
 }
