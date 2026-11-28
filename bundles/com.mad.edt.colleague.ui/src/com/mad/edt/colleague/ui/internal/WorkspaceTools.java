@@ -208,13 +208,32 @@ public final class WorkspaceTools {
             final List<IResource> matches = new ArrayList<>();
             theProject.accept(resource -> {
                 if(resource.getType() == IResource.FILE
-                    && resource.getProjectRelativePath().toPortableString()
-                        .toLowerCase(Locale.ROOT).contains(theNeedle)) {
+                    && matchesWorkspacePath(theProject.getName(),
+                        resource.getProjectRelativePath().toPortableString(), theNeedle)) {
                     matches.add(resource);
                 }
                 return matches.size() < 5_000;
             });
             return matches;
+        }
+
+        /**
+         * Whether a file matches the listing pattern. The listing prints
+         * workspace-relative paths that start with the project name, so the
+         * match runs against that same full path: a pattern copied from the
+         * listing keeps working, and a project-relative pattern still matches
+         * because it is a substring of the full path.
+         *
+         * @param theProjectName open project name
+         * @param theRelativePath portable project-relative path of the file
+         * @param theNeedle lower-cased pattern to look for
+         * @return true when the workspace-relative path contains the pattern
+         */
+        static boolean matchesWorkspacePath(final String theProjectName,
+            final String theRelativePath, final String theNeedle) {
+            final String fullPath = (theProjectName + '/' + theRelativePath)
+                .toLowerCase(Locale.ROOT);
+            return fullPath.contains(theNeedle);
         }
     }
 
