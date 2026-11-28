@@ -151,6 +151,10 @@ class McpClientHandshakeTest {
                     + "\"description\":\"echoes its argument\","
                     + "\"inputSchema\":{\"type\":\"object\"},"
                     + "\"annotations\":{\"readOnlyHint\":true}}]}";
+            } else if(TOOLS_CALL.equals(method) && request.contains("resource_tool")) {
+                result = "{\"content\":[{\"type\":\"resource\",\"resource\":"
+                    + "{\"uri\":\"embedded://listing.md\",\"mimeType\":\"text/markdown\","
+                    + "\"text\":\"## projects\\nYAXUNIT_ERPUH ready\"}}],\"isError\":false}";
             } else if(TOOLS_CALL.equals(method) && !request.contains("unknown_tool")) {
                 result = "{\"content\":[{\"type\":\"text\",\"text\":\"echo: hello\"}],"
                     + "\"isError\":false}";
@@ -344,6 +348,19 @@ class McpClientHandshakeTest {
             Assertions.assertTrue(fake.methods.contains(TOOLS_CALL));
             Assertions.assertTrue(failure.getMessage().contains("unknown method"),
                 failure.getMessage());
+        }
+    }
+
+    @Test
+    @DisplayName("a resource content part carries its embedded text to the caller")
+    void resourceContentPartIsUnwrapped() throws Exception {
+        try (FakeHttpServer fake = new FakeHttpServer();
+            McpClient client = new McpClient(
+                new McpServerConfig("srv", null, fake.url(), true))) {
+            client.discover();
+            final String answer = client.call("resource_tool", null);
+            Assertions.assertTrue(answer.contains("YAXUNIT_ERPUH ready"),
+                "the resource text must reach the agent, got: " + answer);
         }
     }
 
