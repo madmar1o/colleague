@@ -3,10 +3,13 @@ package com.mad.edt.colleague.llm;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
 import com.mad.edt.colleague.http.HttpTransport;
 
 /**
@@ -25,6 +28,15 @@ public class OpenAiCompatibleLLMProvider extends AbstractHttpLLMProvider {
     private static final String TOOL_CALLS = "tool_calls";
     private static final String FUNCTION = "function";
     private static final String ARGUMENTS = "arguments";
+
+    /** Markup blocks the model writes when the call stays in answer text. */
+    private static final Pattern XML_CALL = Pattern.compile(
+        "<\\s*tool_call\\s*>(.*?)<\\s*/\\s*tool_call\\s*>", Pattern.DOTALL);
+    private static final Pattern XML_FUNCTION = Pattern.compile(
+        "<\\s*function\\s*=\\s*([^>\\s]+)\\s*>(.*?)<\\s*/\\s*function\\s*>", Pattern.DOTALL);
+    private static final Pattern XML_PARAMETER = Pattern.compile(
+        "<\\s*parameter\\s*(?:=\\s*)?(?:name\\s*=\\s*)?\"?([^>\"\\s]+)\"?\\s*>"
+            + "(.*?)<\\s*/\\s*parameter\\s*>", Pattern.DOTALL);
 
     /**
      * @param theConfig endpoint configuration; base URL ends with the API
@@ -209,7 +221,15 @@ public class OpenAiCompatibleLLMProvider extends AbstractHttpLLMProvider {
                 calls.add(new ToolCall(entry.getValue()[0], entry.getValue()[1],
                     arguments == null || arguments.length() == 0 ? "{}" : arguments.toString()));
             }
-            return new ChatResult(content.toString(),
+            String answer = content.toString();
+            if(calls.isEmpty() && answer.contains("tool_call")) {
+                final List<ToolCall> recovered = xmlToolCalls(answer);
+                if(!recovered.isEmpty()) {
+                    calls.addAll(recovered);
+                    answer = stripXmlToolCalls(answer);
+                }
+            }
+            return new ChatResult(answer,
                 thinking.length() == 0 ? null : thinking.toString(),
                 modelName[0], finishReason[0],
                 promptTokens[0], completionTokens[0], calls);
@@ -312,6 +332,13 @@ public class OpenAiCompatibleLLMProvider extends AbstractHttpLLMProvider {
                     thinking = textOrNull(message, "reasoning");
                 }
                 calls = parseToolCalls(message.getAsJsonArray(TOOL_CALLS));
+                if(calls.isEmpty() && content.contains("tool_call")) {
+                    final List<ToolCall> recovered = xmlToolCalls(content);
+                    if(!recovered.isEmpty()) {
+                        calls = recovered;
+                        content = stripXmlToolCalls(content);
+                    }
+                }
             }
         }
 
@@ -369,5 +396,61 @@ public class OpenAiCompatibleLLMProvider extends AbstractHttpLLMProvider {
             }
         }
         return calls;
+    }
+
+    /**
+     * Recovers tool calls from answer text that carries them as the chat
+     * template's xml markup instead of the structured field: some endpoints
+     * leave the markup in the content stream.
+     *
+     * @param theContent answer text that may carry xml tool call markup
+     * @return the recovered calls, empty when the text carries none
+     */
+    static List<ToolCall> xmlToolCalls(final String theContent) {
+        final List<ToolCall> calls = new ArrayList<>();
+        final Matcher blocks = XML_CALL.matcher(theContent);
+        int index = 0;
+        while(blocks.find()) {
+            final Matcher functions = XML_FUNCTION.matcher(blocks.group(1));
+            while(functions.find()) {
+                final JsonObject arguments = new JsonObject();
+                final Matcher parameters = XML_PARAMETER.matcher(functions.group(2));
+                while(parameters.find()) {
+                    arguments.add(parameters.group(1),
+                        xmlArgumentValue(parameters.group(2).trim()));
+                }
+                calls.add(new ToolCall("xml_call_" + index, functions.group(1),
+                    arguments.toString()));
+                index++;
+            }
+        }
+        return calls;
+    }
+
+    /**
+     * @param theContent answer text that may carry xml tool call markup
+     * @return the text with every tool call block removed
+     */
+    static String stripXmlToolCalls(final String theContent) {
+        return XML_CALL.matcher(theContent).replaceAll("").trim();
+    }
+
+    /**
+     * @param theValue raw parameter text
+     * @return the value as a number or boolean when it reads like one,
+     *         otherwise the text as-is
+     */
+    private static JsonElement xmlArgumentValue(final String theValue) {
+        if(theValue.matches("-?\\d+")) {
+            try {
+                return new JsonPrimitive(Long.valueOf(theValue));
+            } catch(final NumberFormatException ignored) {
+                return new JsonPrimitive(theValue);
+            }
+        }
+        if("true".equals(theValue) || "false".equals(theValue)) {
+            return new JsonPrimitive(Boolean.valueOf(theValue));
+        }
+        return new JsonPrimitive(theValue);
     }
 }
