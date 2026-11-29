@@ -51,6 +51,19 @@ class ToolPolicyModeTest {
     }
 
     @Test
+    @DisplayName("a remote writer follows the mode, not the accident of which local tools were offered")
+    void remoteToolsFollowTheModeNotTheLocalToolSet() {
+        Assertions.assertFalse(policy.allowsRemoteIn(ChatMode.PLAN, false),
+            "the plan mode must not hand a remote pen to the model either");
+        Assertions.assertTrue(policy.allowsRemoteIn(ChatMode.PLAN, true),
+            "a server that declares the call read-only keeps it in a planning run");
+        Assertions.assertTrue(policy.allowsRemoteIn(ChatMode.EXECUTE, false),
+            "the execute mode offers a write-capable remote tool even when no local writer survived");
+        Assertions.assertFalse(policy.allowsRemoteIn(ChatMode.ASK, true),
+            "the ask mode offers no tool at all, remote ones included");
+    }
+
+    @Test
     @DisplayName("the mode gate composes with the profile gate")
     void modeGateAddsToTheProfileGateWithoutReplacingIt() {
         // a profile that lists write_file still cannot get it through the

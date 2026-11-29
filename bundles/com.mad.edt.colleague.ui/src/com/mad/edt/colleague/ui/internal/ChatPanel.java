@@ -2054,19 +2054,16 @@ public final class ChatPanel {
         }
         final ToolPolicy policy = new ToolPolicy().excludeUnused(PRUNE_AFTER_IDLE_RUNS);
         final Set<String> reserved = new LinkedHashSet<>();
-        boolean localWrites = false;
         for(final IToolExecutor tool : theLocalTools) {
             reserved.add(tool.getName());
-            localWrites |= "write_file".equals(tool.getName())
-                || "edit_file".equals(tool.getName());
         }
         final List<IToolExecutor> remote = new ArrayList<>();
         for(final IToolExecutor tool
             : ourMcpCatalog.tools(reserved, this::confirmRemoteCall)) {
-            if(!tool.isParallelSafe() && !localWrites) {
-                continue; // a read-only run keeps read-only remote tools only
-            }
-            if(policy.allowsIn(theMode, tool.getName())
+            // the server's own read-only declaration is the write gate here;
+            // our local writer names say nothing about remote tools, and the
+            // execute mode pairs a remote writer with its confirmation dialog
+            if(policy.allowsRemoteIn(theMode, tool.isParallelSafe())
                 && policy.allows(theProfile, tool.getName())
                 && policy.shouldOffer(ourToolUsage, tool.getName())) {
                 remote.add(tool);
