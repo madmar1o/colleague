@@ -7,6 +7,7 @@ import java.util.Date;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
@@ -38,6 +39,7 @@ import org.eclipse.swt.widgets.Listener;
 import org.eclipse.swt.widgets.Text;
 
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.mad.edt.colleague.agent.AgentAnswer;
 import com.mad.edt.colleague.agent.AgentBudgets;
@@ -64,6 +66,7 @@ import com.mad.edt.colleague.chat.ConversationStore;
 import com.mad.edt.colleague.chat.EscapeSequence;
 import com.mad.edt.colleague.chat.PageCatalogEvents;
 import com.mad.edt.colleague.chat.PageCommandHandler;
+import com.mad.edt.colleague.chat.PageStateEvents;
 import com.mad.edt.colleague.chat.PendingInputFill;
 import com.mad.edt.colleague.chat.StreamBatcher;
 import com.mad.edt.colleague.chat.TurnController;
@@ -507,6 +510,7 @@ public final class ChatPanel {
         ourConfig = theConfig;
         ColleagueLog.info("[colleague] agent config reloaded: max-steps=" + theConfig.maxSteps()
             + ", tool-result-chars=" + theConfig.toolResultChars());
+        pushStateEvent();
     }
 
     /**
@@ -1117,7 +1121,8 @@ public final class ChatPanel {
             final SkillRegistry skills =
                 ourSkillSupplier == null ? null : ourSkillSupplier.get();
             pushNow("catalog", PageCatalogEvents.build(
-                commands == null ? List.of() : commands.catalog(), skills, profileCatalog()));
+                commands == null ? List.of() : commands.catalog(), skills, profileCatalog(),
+                ourProfileName));
         }
 
         /**
@@ -1277,12 +1282,78 @@ public final class ChatPanel {
             }
             payload.addProperty("sub", sub);
             payload.addProperty("mode", AgentMode.current().wireName());
+            // one state block, so the page never has to remember on its own
+            // which profile answers, which model runs and which limits hold
+            mergeState(payload, statePayload(EMBEDDED_TRANSPORT));
         }
         ourBridge.push(theKind, payload);
         final PageTransport mirror = ourMirrorTransport;
         if(mirror != null) {
-            mirror.push(theKind, payload);
+            mirror.push(theKind, isStateEvent(theKind)
+                ? copyWithTransport(payload, WEB_TRANSPORT) : payload);
         }
+    }
+
+    /** web page opened in a browser, as the state payload names it */
+    private static final String WEB_TRANSPORT = "web";
+    /** chat tab inside the workbench, as the state payload names it */
+    private static final String EMBEDDED_TRANSPORT = "embedded";
+
+    /**
+     * @param theKind event name to judge
+     * @return {@code true} when this event carries the state block, whose
+     *         transport differs between the workbench tab and a browser tab
+     */
+    private static boolean isStateEvent(final String theKind) {
+        return "ready".equals(theKind) || "state".equals(theKind);
+    }
+
+    /**
+     * @param theTransport who the payload is meant for
+     * @return the current chat state: mode, switch, picked profile, model, the
+     *         limits in force and the settings file they came from
+     */
+    private JsonObject statePayload(final String theTransport) {
+        return PageStateEvents.build(AgentMode.current().wireName(), AgentMode.isOn(),
+            ourProfileName, ourModel, ourConfig, theTransport);
+    }
+
+    /**
+     * Copies a state-carrying payload for the other transport, so the workbench
+     * tab and the browser tab each read their own name in the same field.
+     *
+     * @param thePayload payload already built for the first transport
+     * @param theTransport name to write into the copy
+     * @return an independent copy, the original stays untouched
+     */
+    private static JsonObject copyWithTransport(final JsonObject thePayload,
+        final String theTransport) {
+        final JsonObject copy = thePayload.deepCopy();
+        copy.addProperty("transport", theTransport);
+        return copy;
+    }
+
+    /**
+     * Copies every field of a state block into a wider event payload.
+     *
+     * @param thePayload payload to extend
+     * @param theState state block to merge
+     */
+    private static void mergeState(final JsonObject thePayload, final JsonObject theState) {
+        for(final Map.Entry<String, JsonElement> field : theState.entrySet()) {
+            thePayload.add(field.getKey(), field.getValue());
+        }
+    }
+
+    /**
+     * Tells both pages that the state moved - a profile was picked, or the
+     * settings file changed under the running agent.
+     */
+    private void pushStateEvent() {
+        if(ourBridge == null || !ourBridge.isReady()) {
+            return;
+        }
+        postEvent("state", statePayload(EMBEDDED_TRANSPORT));
     }
 
     /**
@@ -1469,6 +1540,7 @@ public final class ChatPanel {
         if(profile == null) {
             ourProfileName = "";
             setStatus("Профиль: обычный ассистент");
+            pushStateEvent();
             return;
         }
         final StringBuilder note = new StringBuilder("Профиль: ").append(profile.getName());
@@ -1479,6 +1551,7 @@ public final class ChatPanel {
             note.append(", шагов: ").append(profile.getMaxSteps());
         }
         setStatus(note.toString());
+        pushStateEvent();
     }
     /** Plain styled-text conversation used when no browser backend is available. */
     private void createFallback(final Composite theParent) {
