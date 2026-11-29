@@ -40,6 +40,7 @@ import org.eclipse.swt.widgets.Text;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.mad.edt.colleague.agent.AgentAnswer;
+import com.mad.edt.colleague.agent.AgentBudgets;
 import com.mad.edt.colleague.agent.AgentLoop;
 import com.mad.edt.colleague.agent.AgentMemory;
 import com.mad.edt.colleague.agent.AgentMode;
@@ -54,6 +55,8 @@ import com.mad.edt.colleague.agent.subagent.SubagentRegistry;
 import com.mad.edt.colleague.agent.subagent.SubagentSettings;
 import com.mad.edt.colleague.agent.subagent.SubagentTool;
 import com.mad.edt.colleague.agents.AgentProfile;
+import com.mad.edt.colleague.settings.AgentConfig;
+import com.mad.edt.colleague.settings.ConfigWatcher;
 import com.mad.edt.colleague.agents.ToolPolicy;
 import com.mad.edt.colleague.chat.ContextBudget;
 import com.mad.edt.colleague.chat.ContextSnapshot;
@@ -97,7 +100,7 @@ public final class ChatPanel {
      * just to locate the files a task names, and at eight the budget dies
      * before the interesting half of the work starts.
      */
-    private static final int AGENT_MAX_STEPS = 12;
+    private static final int CONFIG_POLL_MS = 2_000;
     /**
      * Finished runs an offered tool may go uncalled before it leaves the
      * advertised catalog; a call inside a run resets the streak, so a pruned
@@ -132,6 +135,8 @@ public final class ChatPanel {
 
     private final ChatSession ourSession;
     private final String ourModel;
+    private AgentConfig ourConfig = AgentConfig.defaults();
+    private ConfigWatcher ourConfigWatcher;
 
     private Composite ourRoot;
     private BridgeBrowser ourBridge;
@@ -462,6 +467,46 @@ public final class ChatPanel {
      */
     public void setSkillSupplier(final Supplier<SkillRegistry> theSkillSupplier) {
         ourSkillSupplier = theSkillSupplier;
+    }
+
+    /**
+     * @param theFile agent config file to watch, may be {@code null}
+     */
+    public void setConfigFile(final java.io.File theFile) {
+        if(theFile == null) {
+            return;
+        }
+        ourConfig = AgentConfig.load(theFile.toPath());
+        ourConfigWatcher = new ConfigWatcher(theFile.toPath(), this::applyConfig);
+        scheduleConfigPoll();
+    }
+
+    /**
+     * Arms the one-shot SWT timer that asks the watcher for changes; each tick
+     * re-arms itself while the panel lives, so no thread is owned by the panel.
+     */
+    private void scheduleConfigPoll() {
+        final Display display = Display.getDefault();
+        if(display == null || display.isDisposed()) {
+            return;
+        }
+        display.timerExec(CONFIG_POLL_MS, () -> {
+            if(ourConfigWatcher != null) {
+                ourConfigWatcher.tick();
+            }
+            if(ourRoot != null && !ourRoot.isDisposed()) {
+                scheduleConfigPoll();
+            }
+        });
+    }
+
+    /**
+     * @param theConfig fresh config snapshot
+     */
+    private void applyConfig(final AgentConfig theConfig) {
+        ourConfig = theConfig;
+        ColleagueLog.info("[colleague] agent config reloaded: max-steps=" + theConfig.maxSteps()
+            + ", tool-result-chars=" + theConfig.toolResultChars());
     }
 
     /**
@@ -1957,7 +2002,8 @@ public final class ChatPanel {
         final AgentLoop loop = new AgentLoop(ourSession.getProvider(),
             tools, model, maxSteps, theCancellation,
             new PageAgentObserver(new LoggingAgentObserver(ourToolUsage),
-                this::pushToolChip, this::setStatus, this::pushTraceBlock));
+                this::pushToolChip, this::setStatus, this::pushTraceBlock),
+            ourConfig);
         final String system = buildSystemFor(profile);
         final String task = buildTaskFor(theQuestion, theContext);
         final long startedAt = System.nanoTime();
@@ -2123,8 +2169,8 @@ public final class ChatPanel {
      * @return the profile step budget or the panel default
      */
     private int maxStepsFor(final AgentProfile theProfile) {
-        return theProfile != null && theProfile.getMaxSteps() > 0
-            ? theProfile.getMaxSteps() : AGENT_MAX_STEPS;
+        final int profileSteps = theProfile != null ? theProfile.getMaxSteps() : 0;
+        return AgentBudgets.forTurn(ourConfig, profileSteps);
     }
 
     /**
