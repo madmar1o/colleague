@@ -56,10 +56,14 @@ class PageCatalogEventsTest {
     private static final String HELPER = "helper";
     private static final String DELEGATED = "delegated";
     private static final String INVISIBLE = "invisible";
+    /** a name the workspace does not have a profile for */
+    private static final String GONE = "gone";
     private static final String READ_FILE = "read_file";
     private static final String SEARCH_CODE = "search_code";
     /** model the analyst profile pins */
     private static final String ANALYST_MODEL = "qwen3:8b";
+    /** marks the one contact or profile the chat is currently running as */
+    private static final String ACTIVE = "active";
     /** skill the workspace has installed in the first fixture */
     private static final String REPORTER = "reporter";
     /** profile hidden from the chip and from the page */
@@ -225,5 +229,65 @@ class PageCatalogEventsTest {
         Assertions.assertEquals(TOOLS_LIST, card.get(TOOLS).getAsString());
         Assertions.assertEquals(SYSTEM_PROMPT, card.get(SYSTEM).getAsString(),
             "the edit form repopulates from the card, so the prompt travels with it");
+    }
+
+    @Test
+    @DisplayName("the catalog marks the profile the chat is currently running as")
+    void activeProfileIsMarkedExactlyOnce() {
+        final JsonObject payload = PageCatalogEvents.build(List.of(), new SkillRegistry(),
+            List.of(profile(REVIEWER, REVIEW_ONLY), profile(HELPER, DELEGATE_WORKER)), HELPER);
+
+        final JsonArray profiles = payload.getAsJsonArray(PROFILES);
+        Assertions.assertEquals(2, profiles.size());
+        Assertions.assertFalse(profiles.get(0).getAsJsonObject().get(ACTIVE).getAsBoolean());
+        Assertions.assertTrue(profiles.get(1).getAsJsonObject().get(ACTIVE).getAsBoolean(),
+            "the chip and the settings overlay both read the current pick out of this field");
+    }
+
+    @Test
+    @DisplayName("the rail marks the active contact, the built-in one while no profile is picked")
+    void activeContactIsMarkedInTheRail() {
+        final JsonObject picked = PageCatalogEvents.build(List.of(), new SkillRegistry(),
+            List.of(profile(REVIEWER, REVIEW_ONLY)), REVIEWER);
+        Assertions.assertFalse(railContact(picked, 0).get(ACTIVE).getAsBoolean());
+        Assertions.assertTrue(railContact(picked, 1).get(ACTIVE).getAsBoolean());
+
+        final JsonObject builtIn = PageCatalogEvents.build(List.of(), new SkillRegistry(),
+            List.of(profile(REVIEWER, REVIEW_ONLY)), BUILT_IN);
+        Assertions.assertTrue(railContact(builtIn, 0).get(ACTIVE).getAsBoolean(),
+            "no profile picked means the default colleague is the one answering");
+        Assertions.assertFalse(railContact(builtIn, 1).get(ACTIVE).getAsBoolean());
+    }
+
+    @Test
+    @DisplayName("a pick naming a profile the workspace no longer has marks nothing active")
+    void unknownActiveNameMarksNothingActive() {
+        final JsonObject payload = PageCatalogEvents.build(List.of(), new SkillRegistry(),
+            List.of(profile(REVIEWER, REVIEW_ONLY)), GONE);
+        Assertions.assertFalse(payload.getAsJsonArray(PROFILES).get(0).getAsJsonObject()
+            .get(ACTIVE).getAsBoolean());
+        Assertions.assertFalse(railContact(payload, 1).get(ACTIVE).getAsBoolean());
+    }
+
+    @Test
+    @DisplayName("the catalog without an active name still carries the field, as false")
+    void catalogWithoutAnActiveNameStillCarriesTheField() {
+        final JsonObject payload = PageCatalogEvents.build(List.of(), new SkillRegistry(),
+            List.of(profile(REVIEWER, REVIEW_ONLY)));
+        Assertions.assertFalse(payload.getAsJsonArray(PROFILES).get(0).getAsJsonObject()
+            .get(ACTIVE).getAsBoolean());
+        Assertions.assertFalse(railContact(payload, 0).get(ACTIVE).getAsBoolean(),
+            "the page reads one field shape, so the field is never missing");
+    }
+
+    /** profile fixture sharing the system prompt and an empty tool allow-list */
+    private static AgentProfile profile(final String theName, final String theDescription) {
+        return AgentProfile.builder(theName).description(theDescription).system(SYSTEM)
+            .tools(Set.of()).build();
+    }
+
+    /** one entry of the contacts rail section */
+    private static JsonObject railContact(final JsonObject thePayload, final int theIndex) {
+        return thePayload.getAsJsonArray(CONTACTS).get(theIndex).getAsJsonObject();
     }
 }
