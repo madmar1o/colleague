@@ -261,6 +261,47 @@ button.scrollbottom:hover { border-color: var(--accent); }
   border-radius: 8px; padding: 6px 8px;
 }
 .chipdetail.show { display: block; }
+/* Settings overlay: a page opened in a real browser has no workbench
+   preference page to open, so the gear shows this panel instead. Everything
+   on it is painted from the state the bridge pushes; only the mode buttons
+   and the profile pick send a command back. */
+.overlay {
+  position: fixed; inset: 0; display: none; z-index: 40;
+  align-items: center; justify-content: center; background: rgba(0, 0, 0, .45);
+}
+.overlay.show { display: flex; }
+.settings {
+  width: min(560px, 92vw); max-height: 86vh; overflow-y: auto; padding: 14px 16px;
+  background: var(--panel); color: var(--text); border: 1px solid var(--line);
+  border-radius: 12px; font-size: 13px;
+}
+.settings h2 { margin: 0 0 4px; font-size: 15px; }
+.settings .sect { margin-top: 14px; }
+.settings .cap { color: var(--muted); font-size: 11px; margin-bottom: 4px; }
+.setrow {
+  display: flex; align-items: center; gap: 8px; margin-bottom: 4px; padding: 6px 8px;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--panel2);
+  cursor: pointer;
+}
+.setrow.sel { border-color: var(--accent); }
+.setrow .nm { font-weight: 600; }
+.setrow .ds { color: var(--muted); font-size: 11px; }
+.setrow .tag { margin-left: auto; color: var(--muted); font-size: 11px; }
+.modes { display: flex; gap: 6px; }
+.modes button {
+  padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--chip); color: var(--text); cursor: pointer;
+}
+.modes button.sel { border-color: var(--accent); }
+.limits { width: 100%; border-collapse: collapse; font-size: 12px; }
+.limits td { padding: 3px 4px; border-bottom: 1px solid var(--line); }
+.limits td.v { text-align: right; font-family: monospace; }
+.cfgpath { color: var(--muted); font-family: monospace; font-size: 11px; word-break: break-all; }
+.setfoot { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; }
+.setfoot button {
+  padding: 6px 12px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--chip); color: var(--text); cursor: pointer;
+}
 </style>
 </head>
 <body>
@@ -295,6 +336,30 @@ button.scrollbottom:hover { border-color: var(--accent); }
   <button class="send" id="btnsend" type="submit">Спросить</button>
 </form>
 <div class="hint">Ctrl+Enter — отправить · Shift+Tab — режим кнопки отправки (спросить / план / исполнение) · Ctrl+V с картинкой — приложить файл · два ESC — режим исполнения</div>
+</div>
+<div class="overlay" id="settings">
+  <div class="settings">
+    <h2>Настройки коллеги</h2>
+    <div class="sect">
+      <div class="cap">Режим работы</div>
+      <div class="modes" id="setmodes"></div>
+    </div>
+    <div class="sect">
+      <div class="cap">Кто отвечает</div>
+      <div id="setprofiles"></div>
+    </div>
+    <div class="sect">
+      <div class="cap">Ограничения агента (изменение — только в файле)</div>
+      <table class="limits" id="setlimits"></table>
+    </div>
+    <div class="sect">
+      <div class="cap">Файл настроек</div>
+      <div class="cfgpath" id="setcfg"></div>
+    </div>
+    <div class="setfoot">
+      <button id="setclose" type="button">Закрыть</button>
+    </div>
+  </div>
 </div>
 <script>
 "use strict";
@@ -925,6 +990,9 @@ document.addEventListener("keydown", function (e) {
 }, true);
 document.addEventListener("keydown", function (e) {
   if (e.key !== "Escape") { return; }
+  /* an open settings overlay swallows the first ESC: closing it must not
+     reach the chat and stop a running answer */
+  if (settingsOpen) { closeSettings(); return; }
   /* while an answer streams, Esc is the stop key: it must never count
      toward the double-ESC edit-mode gesture */
   if (pageBusy) { apiCall("abort", {}); } else { apiCall("esc", {}); }
@@ -933,6 +1001,12 @@ document.getElementById("btnnew").addEventListener("click", function () {
   apiCall("newChat", {});
 });
 document.getElementById("btngear").addEventListener("click", function () {
+  /* The workbench tab hands the gear to Java, which opens the preference
+     page there. A page opened in a real browser has no workbench window to
+     bring forward, so the same gear opens the overlay instead; only the
+     bridge injects window.colleagueWeb, which makes it the marker of "this
+     page was opened in a browser". */
+  if (typeof window.colleagueWeb === "object") { openSettings(); return; }
   apiCall("openSettings", {});
 });
 document.getElementById("btnback").addEventListener("click", function () {
@@ -994,6 +1068,138 @@ function setProfiles(list) {
   profileNames = (list || []).map(function (p) { return p.name; });
   if (profileIdx >= profileNames.length) { profileIdx = -1; }
 }
+/* Page state: the bridge pushes the mode, the picked profile, the model and
+   the limits in force inside `ready` and repeats them as a `state` event
+   whenever one of them moves. The page keeps them here and repaints from
+   them, so a browser reload lands on the same picture instead of a guess of
+   its own that only this tab knew. */
+var pageState = {
+  mode: "", on: false, profile: null, model: "", limits: null,
+  "config-found": false, "config-file": "", transport: ""
+};
+var settingsOpen = false;
+function applyState(d) {
+  if (!d) { return; }
+  if (d.mode !== undefined) { pageState.mode = d.mode || ""; }
+  if (d.on !== undefined) { pageState.on = !!d.on; }
+  if (d.profile !== undefined) { pageState.profile = d.profile || ""; }
+  if (d.model !== undefined) { pageState.model = d.model || ""; }
+  if (d.limits) { pageState.limits = d.limits; }
+  if (d["config-found"] !== undefined) { pageState["config-found"] = !!d["config-found"]; }
+  if (d["config-file"] !== undefined) { pageState["config-file"] = d["config-file"] || ""; }
+  if (d.transport) { pageState.transport = d.transport; }
+  syncPickFromState();
+  paintStateLine();
+  if (settingsOpen) { paintSettings(); }
+}
+/* The rail marks whoever the bridge says is answering, not whoever this page
+   last clicked: the pick may have moved in the workbench tab or after a
+   settings file reload, and the page that did not move still has to show it. */
+function syncPickFromState() {
+  if (pageState.profile === null) { return; }
+  for (var i = 0; i < contactList.length; i++) {
+    if ((contactList[i].name || "") === pageState.profile) {
+      contactIdx = i;
+      break;
+    }
+  }
+  profileIdx = -1;
+  for (var j = 0; j < profileNames.length; j++) {
+    if (profileNames[j] === pageState.profile) { profileIdx = j; break; }
+  }
+  paintRail();
+  paintHeaderContact(contactList[contactIdx] || null);
+}
+/* The line under the contact name names who answers and under which model;
+   the bridge already wrote a fuller line on `ready`, so an empty state does
+   not erase it. */
+function paintStateLine() {
+  var sub = document.getElementById("hdrsub");
+  if (!sub) { return; }
+  var parts = [];
+  if (pageState.profile) { parts.push(pageState.profile); }
+  if (pageState.model) { parts.push(pageState.model); }
+  if (parts.length) { sub.textContent = parts.join(" · "); }
+}
+/* Settings overlay for the browser page. Read-only by design: the limits
+   belong to the settings file the workspace owns, and the page has no way to
+   write it safely; the two things it can change are the mode and the profile,
+   and both go through the same bridge calls the chat itself uses. */
+var settingsEl = document.getElementById("settings");
+function openSettings() {
+  settingsOpen = true;
+  paintSettings();
+  settingsEl.classList.add("show");
+}
+function closeSettings() {
+  settingsOpen = false;
+  settingsEl.classList.remove("show");
+}
+function paintSettings() {
+  var modes = document.getElementById("setmodes");
+  modes.innerHTML = "";
+  [["ask", "Вопрос"], ["plan", "План"], ["execute", "Исполнение"]].forEach(function (m) {
+    var b = document.createElement("button");
+    b.type = "button";
+    b.textContent = m[1];
+    b.className = pageState.mode === m[0] ? "sel" : "";
+    b.onclick = function () { apiCall("setMode", { mode: m[0] }); };
+    modes.appendChild(b);
+  });
+  var profiles = document.getElementById("setprofiles");
+  profiles.innerHTML = "";
+  contactList.forEach(function (c) {
+    var row = document.createElement("div");
+    var picked = (c.name || "") === (pageState.profile || "");
+    row.className = "setrow" + (picked ? " sel" : "");
+    var nm = document.createElement("div");
+    nm.className = "nm";
+    nm.textContent = c.label || c.name || "Колега по умолчанию";
+    var ds = document.createElement("div");
+    ds.className = "ds";
+    ds.textContent = c.description || "";
+    var tag = document.createElement("div");
+    tag.className = "tag";
+    tag.textContent = picked ? "отвечает" : (c.model ? c.model : "");
+    row.appendChild(nm); row.appendChild(ds); row.appendChild(tag);
+    row.onclick = function () { apiCall("pickProfile", { name: c.name || "" }); };
+    profiles.appendChild(row);
+  });
+  var limits = document.getElementById("setlimits");
+  limits.innerHTML = "";
+  var rows = [
+    ["max-steps", "max-steps", "шагов на вопрос"],
+    ["tool-result-chars", "tool-result-chars", "символов на результат инструмента"],
+    ["repeat-call-limit", "repeat-call-limit", "одинаковых вызовов подряд"],
+    ["repeat-answer-limit", "repeat-answer-limit", "одинаковых ответов подряд"],
+    ["idle-rounds-limit", "idle-rounds-limit", "пустых раундов"]
+  ];
+  rows.forEach(function (r) {
+    var tr = document.createElement("tr");
+    var k = document.createElement("td");
+    k.textContent = r[2] + " (" + r[0] + ")";
+    var v = document.createElement("td");
+    v.className = "v";
+    v.textContent = pageState.limits && pageState.limits[r[0]] !== undefined
+      ? String(pageState.limits[r[0]]) : "—";
+    tr.appendChild(k); tr.appendChild(v);
+    limits.appendChild(tr);
+  });
+  var cfg = document.getElementById("setcfg");
+  if (pageState["config-found"] && pageState["config-file"]) {
+    cfg.textContent = pageState["config-file"];
+  } else {
+    cfg.textContent = "файл настроек не найден — действуют значения по умолчанию";
+  }
+}
+document.getElementById("setclose").addEventListener("click", function () {
+  closeSettings();
+});
+settingsEl.addEventListener("click", function (e) {
+  /* a click on the dimmed area outside the panel closes it, a click inside
+     the panel does not */
+  if (e.target === settingsEl) { closeSettings(); }
+});
 /* Contacts rail: the catalog delivers the agents the chat can run as, the
    built-in colleague first. Picking one is the same pickProfile call the
    chip makes, so the conversation simply continues under that profile -
@@ -1120,7 +1326,11 @@ window.colleaguePush = function (kind, payload) {
       if (data.name) { document.getElementById("hdrname").textContent = data.name; }
       if (data.sub) { document.getElementById("hdrsub").textContent = data.sub; }
       if (data.mode) { setMode(data.mode); }
+      /* the same payload carries the state of the chat: which profile
+         answers, under which model, with which limits and from which file */
+      applyState(data);
       break;
+    case "state": applyState(data); break;
     case "readyPalette": applyPalette(data); break;
     case "history":
       endStream();
@@ -1157,7 +1367,13 @@ window.colleaguePush = function (kind, payload) {
     case "trace": openTrace(data); break;
     case "subagent": addSubagent(data); break;
     case "status": setStatus(data.text || ""); break;
-    case "mode": setMode(data.mode || (data.on ? "execute" : "ask")); setStatus(data.text || ""); break;
+    case "mode":
+      setMode(data.mode || (data.on ? "execute" : "ask"));
+      /* the mode switch travels as a partial state too, so an open overlay
+         marks the right button without waiting for a full state event */
+      applyState(data);
+      setStatus(data.text || "");
+      break;
     case "busy":
       pageBusy = !!data.busy;
       sendEl.textContent = pageBusy ? "Стоп" : modeLabels[curMode];
@@ -1171,6 +1387,13 @@ window.colleaguePush = function (kind, payload) {
       slashCommands = data.commands || [];
       setProfiles(data.profiles || []);
       setContacts(data.contacts || []);
+      /* the catalog also names the profile the chat answers under; until a
+         state event reaches the page this flag is the only marker it has */
+      if (pageState.profile === null) {
+        var marked = (data.contacts || []).filter(function (c) { return c.active; })[0];
+        if (marked) { pageState.profile = marked.name || ""; }
+      }
+      syncPickFromState();
       renderSlashHints();
       renderCatalogLine(data);
       break;
