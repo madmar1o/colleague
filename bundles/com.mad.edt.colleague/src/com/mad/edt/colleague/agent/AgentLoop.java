@@ -559,14 +559,19 @@ public final class AgentLoop {
     }
 
     /**
-     * Hands one executed call to the loop guard and keeps the verdict for
+     * Hands one executed call to the loop guard and keeps the strongest verdict for
      * the caller of the round.
      *
      * @param theCall the call as the model emitted it
      */
     private void noteCall(final ToolCall theCall) {
         final IToolExecutor executor = executors.get(theCall.getName());
-        ourCallVerdict = guard.recordCall(theCall, executor != null && executor.changesState());
+        final LoopGuard.Verdict verdict = guard.recordCall(theCall, executor != null && executor.changesState());
+        if(verdict.action() == LoopGuard.Verdict.Action.STOP
+            || ourCallVerdict.action() != LoopGuard.Verdict.Action.STOP
+                && verdict.action() == LoopGuard.Verdict.Action.NUDGE) {
+            ourCallVerdict = verdict;
+        }
     }
 
     /**
