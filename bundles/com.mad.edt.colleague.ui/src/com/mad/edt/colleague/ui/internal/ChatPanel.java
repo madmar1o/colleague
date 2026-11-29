@@ -793,6 +793,11 @@ public final class ChatPanel {
         public void bridgeReady() {
             pushHistory();
             pushCatalogEvent();
+            // a page that just opened - including a browser reload - has to
+            // learn from the bridge which profile answers, which mode is on
+            // and which limits hold; the one `ready` pushed when the panel was
+            // built is long gone from the event queue by then
+            pushStateEvent();
             // a question staged while the page was still loading arrives now,
             // when its event entry point actually exists
             final String stagedFill = ourPendingFill.drain();
@@ -1284,13 +1289,13 @@ public final class ChatPanel {
             payload.addProperty("mode", AgentMode.current().wireName());
             // one state block, so the page never has to remember on its own
             // which profile answers, which model runs and which limits hold
-            mergeState(payload, statePayload(EMBEDDED_TRANSPORT));
+            mergeState(payload, statePayload(WEB_TRANSPORT));
         }
         ourBridge.push(theKind, payload);
         final PageTransport mirror = ourMirrorTransport;
         if(mirror != null) {
             mirror.push(theKind, isStateEvent(theKind)
-                ? copyWithTransport(payload, WEB_TRANSPORT) : payload);
+                ? copyWithTransport(payload, EMBEDDED_TRANSPORT) : payload);
         }
     }
 
@@ -1350,10 +1355,10 @@ public final class ChatPanel {
      * settings file changed under the running agent.
      */
     private void pushStateEvent() {
-        if(ourBridge == null || !ourBridge.isReady()) {
+        if((ourBridge == null || !ourBridge.isReady()) && ourMirrorTransport == null) {
             return;
         }
-        postEvent("state", statePayload(EMBEDDED_TRANSPORT));
+        postEvent("state", statePayload(WEB_TRANSPORT));
     }
 
     /**
