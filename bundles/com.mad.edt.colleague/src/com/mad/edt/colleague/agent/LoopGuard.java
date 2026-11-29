@@ -1,6 +1,7 @@
 package com.mad.edt.colleague.agent;
 
 import java.util.EnumSet;
+import java.util.Locale;
 import java.util.Set;
 
 import com.google.gson.JsonParser;
@@ -15,12 +16,20 @@ import com.mad.edt.colleague.settings.AgentConfig;
  * <p>The reaction is in two stages. The first hit of a trigger returns a
  * nudge - a short instruction the loop appends to the conversation so the
  * model sees what it is repeating and can change approach. Once a trigger
- * has used its nudge, its next hit returns a stop with an explanation, so a
+ * has used its nudge, its next hit returns a stop naming what repeated, so a
  * determined loop ends in three or four round-trips instead of burning the
  * whole step budget. A turn that makes progress never meets this guard: the
  * counters reset on any different call or any state-changing tool.</p>
  *
- * <p>One instance belongs to one turn; the loop creates it per run.</p>
+ * <p>Idle rounds are the exception to the second stage. A round that changes
+ * nothing is normal for a turn whose job is to look around - listing tools,
+ * reading a guide - and several observers in one round-trip are one round,
+ * not several. So the idle trigger only ever hints once and never stops the
+ * turn; what stops a turn is the same call or the same answer coming back
+ * again, which no investigation justifies.</p>
+ *
+ * <p>One instance belongs to one turn; the loop creates it per run and calls
+ * {@link #endRound()} once per round-trip, after the round's calls.</p>
  */
 public final class LoopGuard {
 
@@ -68,6 +77,22 @@ public final class LoopGuard {
         }
     }
 
+    /**
+     * Triggers that only ever hint. Idleness is one of them: a turn of
+     * observers cannot change the workspace at all, so changing nothing says
+     * nothing about looping and the guard has no business ending such a turn.
+     */
+    private static final Set<Trigger> HINT_ONLY_TRIGGERS = EnumSet.of(Trigger.IDLE_ROUNDS);
+
+    /**
+     * Name fragments of a tool that touches the workspace. Used only when the
+     * executor stays silent about it, which is the common case for tools the
+     * platform contributes under a prefixed name such as {@code mcp_edt_...}.
+     */
+    private static final String[] WRITE_MARKERS = {
+        "write", "edit", "delete", "remove", "create", "update", "apply", "rename", "run",
+    };
+
     /** Same call back to back tolerated before the guard acts. */
     private final int ourCallLimit;
     /** Same answer text back to back tolerated before the guard acts. */
@@ -83,6 +108,8 @@ public final class LoopGuard {
     private String ourLastAnswer;
     private int ourAnswerRepeat;
     private int ourIdleRounds;
+    /** Whether any call of the round being executed changed the workspace. */
+    private boolean ourRoundChangedState;
 
     /**
      * @param theCallLimit same call back to back tolerated, values below two never fire
@@ -126,11 +153,12 @@ public final class LoopGuard {
      * real {@link IToolExecutor#changesState()} uses the two-argument form.
      *
      * @param theCall the call as the model emitted it
-     * @return the verdict for the round so far
+     * @return the verdict for the call itself; the idle counter is decided at
+     *         the end of the round, see {@link #endRound()}
      */
     public Verdict recordCall(final ToolCall theCall) {
         final String name = theCall.getName() == null ? "" : theCall.getName();
-        return recordCall(theCall, name.startsWith("write_") || name.startsWith("edit_"));
+        return recordCall(theCall, changesWorkspace(name, false));
     }
 
     /**
@@ -138,7 +166,8 @@ public final class LoopGuard {
      *
      * @param theCall the call as the model emitted it
      * @param theChangesState whether the tool's executor reports state change
-     * @return the verdict for the round so far
+     * @return the verdict for the call itself; the idle counter is decided at
+     *         the end of the round, see {@link #endRound()}
      */
     public Verdict recordCall(final ToolCall theCall, final boolean theChangesState) {
         final String signature = theCall.getName() + ' ' + normalize(theCall.getArgumentsJson());
@@ -148,8 +177,63 @@ public final class LoopGuard {
             ourLastCallSignature = signature;
             ourCallRepeat = 1;
         }
-        ourIdleRounds = theChangesState ? 0 : ourIdleRounds + 1;
-        return evaluate();
+        if(theChangesState) {
+            ourRoundChangedState = true;
+        }
+        return evaluateTrigger(Trigger.REPEATED_CALL, ourCallRepeat, ourCallLimit,
+            "You are repeating the same tool call: " + ourLastCallSignature,
+            "the same tool call: " + ourLastCallSignature);
+    }
+
+    /**
+     * Closes one round-trip of the turn: several tool calls decided in the
+     * same round-trip are one round for the guard, because a model that asks
+     * three questions at once is working, not looping.
+     *
+     * @return the idle verdict of the round, {@code NONE} when the round
+     *         changed the workspace or the hint was already given
+     */
+    public Verdict endRound() {
+        ourIdleRounds = ourRoundChangedState ? 0 : ourIdleRounds + 1;
+        ourRoundChangedState = false;
+        return evaluateTrigger(Trigger.IDLE_ROUNDS, ourIdleRounds, ourIdleLimit,
+            "You have spent " + ourIdleRounds + " round-trips without changing anything"
+                + " in the workspace", null);
+    }
+
+    /**
+     * @return idle round-trips counted so far in this turn, for the tests that
+     *         check the counter restarts after a state change
+     */
+    int idleRounds() {
+        return ourIdleRounds;
+    }
+
+    /**
+     * Decides whether a tool call counts as progress for the idle counter.
+     * The executor's own answer wins; when it stays silent the name decides,
+     * since a tool contributed by the platform carries its kind in the middle
+     * of a prefixed name such as {@code mcp_edt_write_module}.
+     *
+     * @param theToolName name of the tool as the model sees it
+     * @param theExecutorSaysSo what {@link IToolExecutor#changesState()} reported
+     * @return {@code true} when the call may change the workspace
+     */
+    public static boolean changesWorkspace(final String theToolName,
+        final boolean theExecutorSaysSo) {
+        if(theExecutorSaysSo) {
+            return true;
+        }
+        if(theToolName == null) {
+            return false;
+        }
+        final String lowerCaseName = theToolName.toLowerCase(Locale.ROOT);
+        for(final String marker : WRITE_MARKERS) {
+            if(lowerCaseName.contains(marker)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -172,38 +256,27 @@ public final class LoopGuard {
             ourAnswerRepeat = 1;
         }
         return evaluateTrigger(Trigger.REPEATED_ANSWER, ourAnswerRepeat, ourAnswerLimit,
-            "You have answered this turn with exactly the same text twice: " + normalized);
-    }
-
-    /**
-     * @return the first verdict a call-side trigger is due for, checking the
-     *         repeated call before the idle counter
-     */
-    private Verdict evaluate() {
-        Verdict verdict = evaluateTrigger(Trigger.REPEATED_CALL, ourCallRepeat, ourCallLimit,
-            "You are repeating the same tool call: " + ourLastCallSignature);
-        if(verdict.action() == Verdict.Action.NONE) {
-            verdict = evaluateTrigger(Trigger.IDLE_ROUNDS, ourIdleRounds, ourIdleLimit,
-                "You have spent " + ourIdleRounds + " round-trips without changing anything"
-                    + " in the workspace");
-        }
-        return verdict;
+            "You have answered this turn with exactly the same text twice: " + normalized,
+            "the same answer text");
     }
 
     /**
      * Turns one counter reaching its threshold into a verdict: the first hit
      * of a trigger spends its nudge, any later hit stops the turn. A limit
      * of two therefore means "the second identical thing in a row is the
-     * first warning".
+     * first warning". A hint-only trigger (idleness) stops at its nudge: it
+     * has already told the model what it noticed, and repeating the hint or
+     * acting on it is not the model's fault.
      *
      * @param theTrigger shape being watched
      * @param theCount current consecutive count
      * @param theLimit threshold, values the guard never fires at are skipped
-     * @param theReason what to tell the model or the user
+     * @param theReason what to tell the model when nudging
+     * @param theSubject what was repeated, named in the stop text the user sees
      * @return {@code NONE} below the threshold, {@code NUDGE} or {@code STOP} at it
      */
     private Verdict evaluateTrigger(final Trigger theTrigger, final int theCount,
-        final int theLimit, final String theReason) {
+        final int theLimit, final String theReason, final String theSubject) {
         if(theLimit < 1 || theCount < theLimit) {
             return Verdict.none();
         }
@@ -211,9 +284,12 @@ public final class LoopGuard {
             return Verdict.nudge(theReason + ". Change approach: pick different arguments,"
                 + " use a different tool, or finish the turn with an answer.");
         }
-        return Verdict.stop("Stopped the turn because it was looping: it repeated"
-            + " the same action without progress. The conversation is kept, so the"
-            + " task can be continued with a different instruction.");
+        if(HINT_ONLY_TRIGGERS.contains(theTrigger)) {
+            return Verdict.none();
+        }
+        return Verdict.stop("Stopped the turn because it was looping: it repeated " + theSubject
+            + " without progress. The conversation is kept, so the task can be continued"
+            + " with a different instruction.");
     }
 
     /**

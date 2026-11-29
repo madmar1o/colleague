@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
 
+import com.mad.edt.colleague.ColleagueLog;
 import com.mad.edt.colleague.llm.ChatMessage;
 import com.mad.edt.colleague.llm.ChatRequest;
 import com.mad.edt.colleague.llm.ChatResult;
@@ -230,6 +231,7 @@ public final class AgentLoop {
                 observer.onRound(steps[0], 0);
                 final LoopGuard.Verdict verdict = guard.recordAnswer(result.getContent());
                 if(verdict.action() == LoopGuard.Verdict.Action.STOP) {
+                    ColleagueLog.info("[colleague] loop guard stopped the turn: " + verdict.text());
                     // the turn was stopped for looping, not for spending the
                     // budget: the guard's own explanation goes to the user,
                     // and the conversation travels with the answer so the
@@ -237,6 +239,7 @@ public final class AgentLoop {
                     return new AgentAnswer(verdict.text(), steps[0], executed, false, messages);
                 }
                 if(verdict.action() == LoopGuard.Verdict.Action.NUDGE) {
+                    ColleagueLog.info("[colleague] loop guard nudged the turn: " + verdict.text());
                     // the model answered exactly as before: the nudge belongs
                     // to the carried conversation, whether the turn ends
                     // right here or gets one more round to change its mind
@@ -250,12 +253,16 @@ public final class AgentLoop {
             messages.add(ChatMessage.assistantToolCalls(result.getContent(), result.getToolCalls()));
             executed += runToolRound(result.getToolCalls(), steps[0], messages);
 
-            final LoopGuard.Verdict verdict = ourCallVerdict;
+            // one round-trip, one verdict: the strongest of what the calls and
+            // the idleness of the round earned
+            final LoopGuard.Verdict verdict = strongest(ourCallVerdict, guard.endRound());
             ourCallVerdict = LoopGuard.Verdict.none();
             if(verdict.action() == LoopGuard.Verdict.Action.STOP) {
+                ColleagueLog.info("[colleague] loop guard stopped the turn: " + verdict.text());
                 return new AgentAnswer(verdict.text(), steps[0], executed, false, messages);
             }
             if(verdict.action() == LoopGuard.Verdict.Action.NUDGE) {
+                ColleagueLog.info("[colleague] loop guard nudged the turn: " + verdict.text());
                 messages.add(ChatMessage.user(verdict.text()));
             }
         }
@@ -566,12 +573,33 @@ public final class AgentLoop {
      */
     private void noteCall(final ToolCall theCall) {
         final IToolExecutor executor = executors.get(theCall.getName());
-        final LoopGuard.Verdict verdict = guard.recordCall(theCall, executor != null && executor.changesState());
-        if(verdict.action() == LoopGuard.Verdict.Action.STOP
-            || ourCallVerdict.action() != LoopGuard.Verdict.Action.STOP
-                && verdict.action() == LoopGuard.Verdict.Action.NUDGE) {
-            ourCallVerdict = verdict;
+        final boolean executorSaysSo = executor != null && executor.changesState();
+        final LoopGuard.Verdict verdict = guard.recordCall(theCall,
+            LoopGuard.changesWorkspace(theCall.getName(), executorSaysSo));
+        ourCallVerdict = strongest(ourCallVerdict, verdict);
+    }
+
+    /**
+     * Keeps the stronger of two verdicts: a stop is never replaced, a nudge is
+     * only replaced by a stop. Several tool calls of one round-trip each get
+     * their own verdict, and the round is judged by the strongest of them.
+     *
+     * @param theFirst one verdict, may be {@code NONE}
+     * @param theSecond the other verdict, may be {@code NONE}
+     * @return the verdict the round acts on
+     */
+    private static LoopGuard.Verdict strongest(final LoopGuard.Verdict theFirst,
+        final LoopGuard.Verdict theSecond) {
+        if(theFirst.action() == LoopGuard.Verdict.Action.STOP) {
+            return theFirst;
         }
+        if(theSecond.action() == LoopGuard.Verdict.Action.STOP) {
+            return theSecond;
+        }
+        if(theFirst.action() == LoopGuard.Verdict.Action.NUDGE) {
+            return theFirst;
+        }
+        return theSecond;
     }
 
     /**

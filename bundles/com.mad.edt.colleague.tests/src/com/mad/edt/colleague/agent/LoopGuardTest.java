@@ -90,19 +90,85 @@ class LoopGuardTest {
     }
 
     @Test
-    @DisplayName("rounds that change nothing trigger, a write resets the counter")
-    void idleRoundsTriggerAndWriteResets() {
+    @DisplayName("idle rounds are counted per round-trip, not per tool call")
+    void idleCountsRoundsNotCalls() {
         final LoopGuard guard = guard(100, 100, 3);
 
-        Assertions.assertEquals(Verdict.NONE, guard.recordCall(call(READ_FILE, "{\"path\":\"a\"}")));
-        Assertions.assertEquals(Verdict.NONE, guard.recordCall(call(READ_FILE, "{\"path\":\"b\"}")));
-        final Verdict nudge = guard.recordCall(call(READ_FILE, "{\"path\":\"c\"}"));
+        // one round-trip that asks three questions at once: one round, not three
+        guard.recordCall(call(READ_FILE, "{\"path\":\"a\"}"));
+        guard.recordCall(call(READ_FILE, "{\"path\":\"b\"}"));
+        guard.recordCall(call(READ_FILE, "{\"path\":\"c\"}"));
+        Assertions.assertEquals(Verdict.NONE, guard.endRound(),
+            "several observers in one round-trip are one idle round");
+        Assertions.assertEquals(1, guard.idleRounds());
+
+        guard.recordCall(call(READ_FILE, "{\"path\":\"d\"}"));
+        guard.endRound();
+        guard.recordCall(call(READ_FILE, "{\"path\":\"e\"}"));
+        final Verdict nudge = guard.endRound();
 
         Assertions.assertEquals(Verdict.Action.NUDGE, nudge.action(),
-            "three rounds without a state change is the idle threshold");
-        Assertions.assertEquals(Verdict.NONE,
-            guard.recordCall(call(WRITE_FILE, "{\"path\":\"c\"}")),
-            "a state-changing call is progress and resets the idle counter");
+            "the third round-trip without a state change is the idle threshold");
+    }
+
+    @Test
+    @DisplayName("a state-changing call makes the round it belongs to count as progress")
+    void stateChangeResetsTheIdleCounter() {
+        final LoopGuard guard = guard(100, 100, 2);
+
+        guard.recordCall(call(READ_FILE, "{\"path\":\"a\"}"));
+        Assertions.assertEquals(Verdict.NONE, guard.endRound());
+        guard.recordCall(call(WRITE_FILE, "{\"path\":\"a\"}"));
+        Assertions.assertEquals(Verdict.NONE, guard.endRound(),
+            "the round that wrote is not idle at all");
+        Assertions.assertEquals(0, guard.idleRounds());
+        Assertions.assertEquals(Verdict.NONE, guard.endRound(),
+            "counting restarts after a write, and the hint is not spent twice in a row");
+    }
+
+    @Test
+    @DisplayName("idleness alone never ends the turn, however many idle rounds")
+    void idleAloneNeverStopsTheTurn() {
+        final LoopGuard guard = guard(100, 100, 2);
+
+        Assertions.assertEquals(Verdict.Action.NONE, guard.endRound().action(),
+            "one idle round is below the threshold");
+        Assertions.assertEquals(Verdict.Action.NUDGE, guard.endRound().action(),
+            "the second idle round gets the hint");
+        for(int round = 0; round < 20; round++) {
+            guard.recordCall(call(READ_FILE, "{\"path\":\"" + round + "\"}"));
+            final Verdict verdict = guard.endRound();
+            Assertions.assertNotEquals(Verdict.Action.STOP, verdict.action(),
+                "a turn of observers cannot change the workspace, idleness is not looping");
+        }
+        Assertions.assertEquals(Verdict.Action.NONE, guard.endRound().action(),
+            "the hint is given once per turn, the model is not nagged round after round");
+    }
+
+    @Test
+    @DisplayName("a platform tool carries its kind in the middle of a prefixed name")
+    void prefixedToolNamesStillCountAsProgress() {
+        Assertions.assertTrue(LoopGuard.changesWorkspace("mcp_edt_write_module", false));
+        Assertions.assertTrue(LoopGuard.changesWorkspace("mcp_edt_run_yaxunit_tests", false));
+        Assertions.assertTrue(LoopGuard.changesWorkspace("edit_module", false));
+        Assertions.assertFalse(LoopGuard.changesWorkspace("mcp_edt_list_configurations", false));
+        Assertions.assertFalse(LoopGuard.changesWorkspace("mcp_edt_get_tool_guide", false));
+        Assertions.assertTrue(LoopGuard.changesWorkspace("mcp_edt_read_module", true),
+            "the executor's own answer outranks the name");
+    }
+
+    @Test
+    @DisplayName("the stop text names the call that repeated")
+    void stopTextNamesTheRepeatedCall() {
+        final LoopGuard guard = guard(2, 2, 100);
+
+        guard.recordCall(call(READ_FILE, "{}"));
+        guard.recordCall(call(READ_FILE, "{}"));
+        final Verdict stop = guard.recordCall(call(READ_FILE, "{}"));
+
+        Assertions.assertEquals(Verdict.Action.STOP, stop.action());
+        Assertions.assertTrue(stop.text().contains(READ_FILE),
+            "the user must see which call repeated: " + stop.text());
     }
 
     @Test
