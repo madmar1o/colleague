@@ -16,6 +16,7 @@ public final class Frontmatter {
 
     private static final char BYTE_ORDER_MARK = '\uFEFF';
     private static final String FENCE = "---";
+    private static final char COMMENT = '#';
 
     private final Map<String, String> fields;
     private final String body;
@@ -40,6 +41,38 @@ public final class Frontmatter {
         text = text.replace("\r\n", "\n");
         final HeaderSplit split = splitHeader(text);
         return new Frontmatter(split.fields(), split.rest().strip());
+    }
+
+    /**
+     * Reads a flat settings file: {@code key: value} lines with no fences,
+     * whole-line {@code #} comments and blank lines anywhere. The same rules
+     * as the frontmatter header apply - only the first colon separates key
+     * from value, a line without a colon is skipped, BOM and CRLF tolerated -
+     * so a settings file and a profile header parse identically.
+     *
+     * @param theRaw full file text, {@code null} treated as empty
+     * @return unmodifiable map of keys to trimmed values, in file order
+     */
+    public static Map<String, String> parseFlat(final String theRaw) {
+        String text = theRaw == null ? "" : theRaw;
+        if(!text.isEmpty() && text.charAt(0) == BYTE_ORDER_MARK) {
+            text = text.substring(1);
+        }
+        text = text.replace("\r\n", "\n");
+        final Map<String, String> parsed = new LinkedHashMap<>();
+        for(final String line : text.split("\n")) {
+            final String trimmed = line.trim();
+            if(trimmed.isEmpty() || trimmed.charAt(0) == COMMENT) {
+                continue;
+            }
+            final int colon = trimmed.indexOf(':');
+            if(colon <= 0) {
+                continue;
+            }
+            parsed.put(trimmed.substring(0, colon).trim(),
+                trimmed.substring(colon + 1).trim());
+        }
+        return Collections.unmodifiableMap(parsed);
     }
 
     /**
