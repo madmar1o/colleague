@@ -296,12 +296,21 @@ class ConversationTest {
         }
         // each append compacts as it goes: the oldest turns fold into one
         // digest at the front instead of vanishing, and the newest turns
-        // stay verbatim at the tail
-        assertEquals(27, conversation.snapshotHistory().size());
-        assertTrue(conversation.snapshotHistory().get(0).getContent()
-            .startsWith(Conversation.DIGEST_MARKER));
-        assertEquals("q17", conversation.snapshotHistory().get(1).getContent());
-        assertEquals("a29", conversation.snapshotHistory().get(26).getContent());
+        // stay verbatim at the tail. The cap is a message ceiling, not a
+        // fixed cut: the cap is a ceiling on the size of the replayed list,
+        // so when it bites it keeps the newest run of exchanges back and the
+        // digest of everything older sits in front of them.
+        final List<ChatMessage> history = conversation.snapshotHistory();
+        assertTrue(history.size() <= Conversation.MAX_HISTORY_MESSAGES,
+            "the cap must hold after every append, was " + history.size());
+        assertTrue(history.get(0).getContent().startsWith(Conversation.DIGEST_MARKER));
+        // two caps fired (at the 21st and the 27th exchange), each folding the
+        // oldest exchanges of its time into the digest in front of the newest
+        // run it is allowed to keep verbatim
+        assertEquals("q15", history.get(1).getContent());
+        assertEquals("a29", history.get(history.size() - 1).getContent());
+        assertTrue(history.get(0).getContent().contains("Q: q0"),
+            "the very first turn is still remembered, only in the digest");
     }
 
     @Test

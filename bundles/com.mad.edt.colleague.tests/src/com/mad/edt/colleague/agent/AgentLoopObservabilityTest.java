@@ -160,8 +160,10 @@ class AgentLoopObservabilityTest {
         final ScriptedProvider provider = new ScriptedProvider(List.of(looping, looping, looping,
             finalRound("closed: three reads done, task still open")));
         final RecordingObserver observer = new RecordingObserver();
+        // the guard is switched off here: this test watches the budget path,
+        // and three identical reads would otherwise be stopped as a loop
         final AgentAnswer answer = new AgentLoop(provider, List.of(new StubTool()), "stub", 3,
-            new CancellationFlag(), observer).run("sys", "task");
+            new CancellationFlag(), observer, new LoopGuard(0, 0, 0)).run("sys", "task");
 
         Assertions.assertFalse(answer.isCompleted());
         // the budget died mid-work: the loop spends one more round-trip with

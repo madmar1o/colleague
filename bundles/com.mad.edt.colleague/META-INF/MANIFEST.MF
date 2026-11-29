@@ -21,4 +21,5 @@ Export-Package: com.mad.edt.colleague;x-internal:=false,
  com.mad.edt.colleague.http;x-internal:=true,
  com.mad.edt.colleague.llm;x-internal:=false,
  com.mad.edt.colleague.mcp;x-internal:=false,
+ com.mad.edt.colleague.settings;x-internal:=false,
  com.mad.edt.colleague.skills;x-internal:=false

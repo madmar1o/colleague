@@ -104,6 +104,27 @@ public final class ToolPolicy {
     }
 
     /**
+     * Decides one remote tool against the chat mode. A remote server declares
+     * whether its call is side-effect free, so the write gate keys on that
+     * declaration rather than on our local list of writer names, which knows
+     * nothing about tools the server exposes. The ask mode still offers
+     * nothing, and the plan mode keeps remote readers but drops remote
+     * writers, exactly as it drops the local ones.
+     *
+     * @param theMode chat mode of the coming turn, {@code null} treated as
+     *            {@link ChatMode#ASK}
+     * @param theToolReadOnly whether the server declared the call side-effect
+     *            free, {@code null} treated as write-capable
+     * @return whether the mode may offer this remote tool to the model
+     */
+    public boolean allowsRemoteIn(final ChatMode theMode, final boolean theToolReadOnly) {
+        if(theMode == ChatMode.PLAN) {
+            return theToolReadOnly;
+        }
+        return theMode == ChatMode.EXECUTE;
+    }
+
+    /**
      * Adds the pruning stage: a tool the model has been offered for this many
      * finished runs without ever calling stops being offered. The counter
      * lives in {@link ToolUsageStats}, kept by the chat across its runs; a

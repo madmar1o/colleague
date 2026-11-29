@@ -104,6 +104,57 @@ class OpenAiCompatibleStreamContractTest {
     }
 
     @Test
+    @DisplayName("a tool call the model wrote as plain xml text is recovered")
+    void xmlToolCallTextIsRecovered() throws LLMException {
+        // some local runtimes leave the chat template markup in the answer
+        // text instead of raising it as structured tool calls
+        final RecordingHttpTransport transport = RecordingHttpTransport.streaming(200,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Looking.\\n<tool_call>\\n"
+                + "<function=mcp_edt_list_projects>\\n<parameter=format>\\ntext\\n</parameter>"
+                + "\\n</function>\\n</tool_call>\"}}]}",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}",
+            DONE_FRAME);
+        final OpenAiCompatibleLLMProvider provider =
+            new OpenAiCompatibleLLMProvider(config(), transport);
+        final ChatResult result = provider.chatStream(
+            ChatRequest.builder(MODEL).addMessage(ChatMessage.user("hi")).build(),
+            piece -> { }, piece -> { });
+
+        Assertions.assertFalse(result.getToolCalls().isEmpty(),
+            "the xml text must become a tool call");
+        final ToolCall call = result.getToolCalls().get(0);
+        Assertions.assertEquals("mcp_edt_list_projects", call.getName());
+        final JsonObject args = JsonParser.parseString(call.getArgumentsJson()).getAsJsonObject();
+        Assertions.assertEquals("text", args.get("format").getAsString());
+        Assertions.assertEquals("Looking.", result.getContent().trim());
+    }
+
+    @Test
+    @DisplayName("xml tool calls split across deltas are merged and typed")
+    void xmlToolCallsAcrossDeltasAreMerged() throws LLMException {
+        final RecordingHttpTransport transport = RecordingHttpTransport.streaming(200,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"<tool_call>\\n"
+                + "<function=search_code>\\n<parameter=pattern>common</parameter>\"}}]}",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"\\n<parameter=maxResults>10"
+                + "</parameter>\\n</function>\\n</tool_call>\"}}]}",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}",
+            DONE_FRAME);
+        final OpenAiCompatibleLLMProvider provider =
+            new OpenAiCompatibleLLMProvider(config(), transport);
+        final ChatResult result = provider.chatStream(
+            ChatRequest.builder(MODEL).addMessage(ChatMessage.user("hi")).build(),
+            piece -> { }, piece -> { });
+
+        Assertions.assertEquals(1, result.getToolCalls().size());
+        final ToolCall call = result.getToolCalls().get(0);
+        Assertions.assertEquals("search_code", call.getName());
+        final JsonObject args = JsonParser.parseString(call.getArgumentsJson()).getAsJsonObject();
+        Assertions.assertEquals("common", args.get("pattern").getAsString());
+        Assertions.assertEquals(10, args.get("maxResults").getAsInt());
+        Assertions.assertEquals("", result.getContent().trim());
+    }
+
+    @Test
     @DisplayName("the stream goes to chat/completions under the versioned base URL")
     void requestShape() throws LLMException {
         final RecordingHttpTransport transport = RecordingHttpTransport.streaming(200,

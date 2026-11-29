@@ -59,6 +59,45 @@ final class RecordingHttpTransport implements HttpTransport {
     }
 
     /**
+     * @param theStatus status code of the streaming answer
+     * @param theLines body lines delivered before the endpoint goes silent
+     * @return a transport whose line stream stalls forever after the prepared
+     *         lines until the provider closes it
+     */
+    static RecordingHttpTransport stalling(final int theStatus, final String... theLines) {
+        final RecordingHttpTransport transport = new RecordingHttpTransport(null, null);
+        final AtomicBoolean closed = transport.streamClosed;
+        final java.util.Iterator<String> prepared = Arrays.asList(theLines).iterator();
+        final java.util.Iterator<String> stalling = new java.util.Iterator<String>() {
+            @Override
+            public boolean hasNext() {
+                if(prepared.hasNext()) {
+                    return true;
+                }
+                while(!closed.get()) {
+                    try {
+                        Thread.sleep(20);
+                    } catch (final InterruptedException ex) {
+                        Thread.currentThread().interrupt();
+                        return false;
+                    }
+                }
+                return false;
+            }
+
+            @Override
+            public String next() {
+                return prepared.next();
+            }
+        };
+        transport.answer = HttpCallResult.ofLines(theStatus,
+            java.util.stream.StreamSupport.stream(java.util.Spliterators.spliteratorUnknownSize(
+                stalling, java.util.Spliterator.ORDERED), false)
+                .onClose(() -> closed.set(true)));
+        return transport;
+    }
+
+    /**
      * @param theAnswers answers handed out in order; the last one keeps
      *            answering every further call, so a test that asserts the
      *            call count never runs out of prepared results

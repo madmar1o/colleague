@@ -65,6 +65,32 @@ class TurnControllerTest {
     }
 
     @Test
+    void aRunningTurnHoldsTheBusyFlagUntilTheTurnIsFinished() {
+        final TurnController controller = new TurnController();
+        assertFalse(controller.isBusy(), "idle before the first question");
+        controller.startTurn();
+        assertTrue(controller.isBusy(), "one question runs at a time");
+        controller.finishTurn();
+        assertFalse(controller.isBusy(), "the finished turn releases the chat");
+    }
+
+    @Test
+    void anAbortedTurnReleasesTheBusyFlagWhileTheWorkerStillUnwinds() {
+        final TurnController controller = new TurnController();
+        final TurnController.Turn turn = controller.startTurn();
+        assertTrue(controller.abortTurn());
+        // The page is told the answer stopped, so the next question has to be
+        // accepted right away: the old worker can stay blocked in a socket
+        // read for the whole read timeout, and keeping the chat locked that
+        // long drops every further question of the user in silence.
+        assertFalse(controller.isBusy(), "a stop must unlock the chat at once");
+        assertTrue(turn.cancellation().isCancelled(), "the stopped turn stays cancelled");
+        assertFalse(controller.isCurrent(turn), "its late results are still dropped");
+        // a second stop of the same turn is a no-op, not a second abort
+        assertFalse(controller.abortTurn());
+    }
+
+    @Test
     void aReplacedTurnIsStaleAndCannotBeInterruptedThroughIt() {
         final TurnController controller = new TurnController();
         final TurnController.Turn first = controller.startTurn();

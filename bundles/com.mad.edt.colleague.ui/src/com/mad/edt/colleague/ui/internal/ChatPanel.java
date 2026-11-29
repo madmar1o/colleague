@@ -6,6 +6,7 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
@@ -39,6 +40,7 @@ import org.eclipse.swt.widgets.Text;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.mad.edt.colleague.agent.AgentAnswer;
+import com.mad.edt.colleague.agent.AgentBudgets;
 import com.mad.edt.colleague.agent.AgentLoop;
 import com.mad.edt.colleague.agent.AgentMemory;
 import com.mad.edt.colleague.agent.AgentMode;
@@ -53,8 +55,11 @@ import com.mad.edt.colleague.agent.subagent.SubagentRegistry;
 import com.mad.edt.colleague.agent.subagent.SubagentSettings;
 import com.mad.edt.colleague.agent.subagent.SubagentTool;
 import com.mad.edt.colleague.agents.AgentProfile;
+import com.mad.edt.colleague.settings.AgentConfig;
+import com.mad.edt.colleague.settings.ConfigWatcher;
 import com.mad.edt.colleague.agents.ToolPolicy;
 import com.mad.edt.colleague.chat.ContextBudget;
+import com.mad.edt.colleague.chat.ContextSnapshot;
 import com.mad.edt.colleague.chat.ConversationStore;
 import com.mad.edt.colleague.chat.EscapeSequence;
 import com.mad.edt.colleague.chat.PageCatalogEvents;
@@ -95,7 +100,7 @@ public final class ChatPanel {
      * just to locate the files a task names, and at eight the budget dies
      * before the interesting half of the work starts.
      */
-    private static final int AGENT_MAX_STEPS = 12;
+    private static final int CONFIG_POLL_MS = 2_000;
     /**
      * Finished runs an offered tool may go uncalled before it leaves the
      * advertised catalog; a call inside a run resets the streak, so a pruned
@@ -130,6 +135,8 @@ public final class ChatPanel {
 
     private final ChatSession ourSession;
     private final String ourModel;
+    private AgentConfig ourConfig = AgentConfig.defaults();
+    private ConfigWatcher ourConfigWatcher;
 
     private Composite ourRoot;
     private BridgeBrowser ourBridge;
@@ -170,7 +177,6 @@ public final class ChatPanel {
     private String ourCachedQuestion = "";
     /** question staged for a chat page that has not announced itself yet. */
     private final PendingInputFill ourPendingFill = new PendingInputFill();
-    private boolean ourBusy;
     private boolean ourPageProofDone;
     private final TurnController ourTurns = new TurnController();
     private Job ourQuestionJob;
@@ -461,6 +467,46 @@ public final class ChatPanel {
      */
     public void setSkillSupplier(final Supplier<SkillRegistry> theSkillSupplier) {
         ourSkillSupplier = theSkillSupplier;
+    }
+
+    /**
+     * @param theFile agent config file to watch, may be {@code null}
+     */
+    public void setConfigFile(final java.io.File theFile) {
+        if(theFile == null) {
+            return;
+        }
+        ourConfig = AgentConfig.load(theFile.toPath());
+        ourConfigWatcher = new ConfigWatcher(theFile.toPath(), this::applyConfig);
+        scheduleConfigPoll();
+    }
+
+    /**
+     * Arms the one-shot SWT timer that asks the watcher for changes; each tick
+     * re-arms itself while the panel lives, so no thread is owned by the panel.
+     */
+    private void scheduleConfigPoll() {
+        final Display display = Display.getDefault();
+        if(display == null || display.isDisposed()) {
+            return;
+        }
+        display.timerExec(CONFIG_POLL_MS, () -> {
+            if(ourConfigWatcher != null) {
+                ourConfigWatcher.tick();
+            }
+            if(ourRoot != null && !ourRoot.isDisposed()) {
+                scheduleConfigPoll();
+            }
+        });
+    }
+
+    /**
+     * @param theConfig fresh config snapshot
+     */
+    private void applyConfig(final AgentConfig theConfig) {
+        ourConfig = theConfig;
+        ColleagueLog.info("[colleague] agent config reloaded: max-steps=" + theConfig.maxSteps()
+            + ", tool-result-chars=" + theConfig.toolResultChars());
     }
 
     /**
@@ -1083,13 +1129,13 @@ public final class ChatPanel {
          */
         private void continueAgent() {
             final List<ChatMessage> conversation = ourInterruptedConversation;
-            if(ourBusy || conversation.isEmpty() || ourBridge == null || !ourBridge.isReady()) {
+            if(ourTurns.isBusy() || conversation.isEmpty() || ourBridge == null
+                || !ourBridge.isReady()) {
                 return;
             }
             // the continuation owns the exchange from here: a fresh interruption
             // re-arms the offer, a completed answer clears it in runAgent
             ourInterruptedConversation = List.of();
-            ourBusy = true;
             final TurnController.Turn turn = ourTurns.startTurn();
             final JsonObject busyOn = new JsonObject();
             busyOn.addProperty("busy", Boolean.TRUE);
@@ -1140,7 +1186,9 @@ public final class ChatPanel {
                     // status so it cannot leak into the next pooled worker run
                     Thread.interrupted();
                 }
-                ourBusy = false;
+                if(ourTurns.isCurrent(theTurn)) {
+                    ourTurns.finishTurn();
+                }
                 Display.getDefault().asyncExec(() -> {
                     if(ourBridge != null && ourBridge.isReady() && !ourRoot.isDisposed()) {
                         final JsonObject busyOff = new JsonObject();
@@ -1495,7 +1543,7 @@ public final class ChatPanel {
      */
     private void sendQuestion(final String theQuestion) {
         final String question = theQuestion == null ? "" : theQuestion.trim();
-        if(question.isEmpty() || ourBusy) {
+        if(question.isEmpty() || ourTurns.isBusy()) {
             return;
         }
         // a slash line naming a loaded command is expanded into its prompt
@@ -1515,7 +1563,6 @@ public final class ChatPanel {
         } else {
             echoInTextEditor(question, context, editMode);
         }
-        ourBusy = true;
         final TurnController.Turn turn = ourTurns.startTurn();
         if(ourAskButton != null && !ourAskButton.isDisposed()) {
             ourAskButton.setEnabled(false);
@@ -1630,7 +1677,7 @@ public final class ChatPanel {
         } catch (final Exception ex) {
             return handleQuestionFailure(ex, theTurn, theBrowser);
         } finally {
-            finishQuestionTurn(theBrowser);
+            finishQuestionTurn(theTurn, theBrowser);
         }
     }
 
@@ -1679,7 +1726,13 @@ public final class ChatPanel {
         // window runs out: only the stop reason says so, and without
         // this note the user reads a shortened answer as a full one
         String stats = baseStats;
-        if(ourSession.wasLastTurnTruncated()) {
+        final String context = contextSummary(ourSession.lastContextSnapshot());
+        if(!context.isEmpty()) {
+            // the snapshot carries the runtime-truncation mark among its
+            // numbers, so the plain note below is only the fallback for
+            // turns that produced no measurement
+            stats = baseStats.isEmpty() ? context : baseStats + ", " + context;
+        } else if(ourSession.wasLastTurnTruncated()) {
             stats = baseStats.isEmpty()
                 ? "Контекст обрезан рантаймом, ответ неполный"
                 : baseStats + " — контекст обрезан рантаймом, ответ неполный";
@@ -1717,6 +1770,55 @@ public final class ChatPanel {
     }
 
     /**
+     * Formats one context snapshot for the status line: how full the prompt
+     * was against the compaction threshold, which window the provider
+     * declares, how much history is replayed, and whether a digest, a
+     * compaction or a runtime truncation is involved. Pure and static on
+     * purpose: the wording is pinned by tests without an SWT display, and
+     * the page renders the status line as-is.
+     *
+     * @param theSnapshot measurement of the finished turn, may be {@code null}
+     *        for turns that never measured (the agent loop)
+     * @return the summary text, empty when there is nothing to report
+     */
+    static String contextSummary(final ContextSnapshot theSnapshot) {
+        if(theSnapshot == null) {
+            return "";
+        }
+        final StringBuilder text = new StringBuilder("ctx ~")
+            .append(approxTokens(theSnapshot.estimatedPromptTokens()))
+            .append('/')
+            .append(approxTokens(theSnapshot.tokenLimit()))
+            .append(" tok, окно ")
+            .append(theSnapshot.providerWindowTokens())
+            .append(", история ")
+            .append(theSnapshot.historyMessages())
+            .append(", дайджест ")
+            .append(theSnapshot.hasDigest() ? "да" : "нет");
+        if(theSnapshot.compactedThisTurn()) {
+            text.append(", компакция да");
+        }
+        if(theSnapshot.runtimeTruncated()) {
+            text.append(", обрезан рантаймом");
+        }
+        return text.toString();
+    }
+
+    /**
+     * @param theTokens token count to render
+     * @return the count as-is below one thousand, otherwise rounded to one
+     *         decimal in thousands with a {@code k} suffix, trailing {@code .0}
+     *         dropped
+     */
+    private static String approxTokens(final int theTokens) {
+        if(theTokens < 1_000) {
+            return Integer.toString(theTokens);
+        }
+        final String kilo = String.format(Locale.ROOT, "%.1f", theTokens / 1_000.0);
+        return (kilo.endsWith(".0") ? kilo.substring(0, kilo.length() - 2) : kilo) + "k";
+    }
+
+    /**
      * @param theException failure of the model call or of the agent loop
      * @param theTurn turn the failure belongs to
      * @param theBrowser whether the chat page receives the events
@@ -1751,16 +1853,22 @@ public final class ChatPanel {
      * Releases the panel after a question turn: leaves the generator gate,
      * clears the stop interrupt of this worker and re-enables the input.
      *
+     * @param theTurn the turn this worker owns; a turn already released by
+     *   {@link TurnController#abortTurn()} needs no finishing here, and a turn
+     *   replaced by a newer question must not clear the new turn's busy flag
      * @param theBrowser whether the chat page receives the events
      */
-    private void finishQuestionTurn(final boolean theBrowser) {
+    private void finishQuestionTurn(final TurnController.Turn theTurn,
+        final boolean theBrowser) {
         GeneratorGate.GLOBAL.leave();
         if(Thread.currentThread().isInterrupted()) {
             // the stop interrupt belongs to this turn only: clear its
             // status so it cannot leak into the next pooled worker run
             Thread.interrupted();
         }
-        ourBusy = false;
+        if(ourTurns.isCurrent(theTurn)) {
+            ourTurns.finishTurn();
+        }
         Display.getDefault().asyncExec(() -> {
             if(ourAskButton != null && !ourAskButton.isDisposed()) {
                 ourAskButton.setEnabled(true);
@@ -1894,7 +2002,8 @@ public final class ChatPanel {
         final AgentLoop loop = new AgentLoop(ourSession.getProvider(),
             tools, model, maxSteps, theCancellation,
             new PageAgentObserver(new LoggingAgentObserver(ourToolUsage),
-                this::pushToolChip, this::setStatus, this::pushTraceBlock));
+                this::pushToolChip, this::setStatus, this::pushTraceBlock),
+            ourConfig);
         final String system = buildSystemFor(profile);
         final String task = buildTaskFor(theQuestion, theContext);
         final long startedAt = System.nanoTime();
@@ -1991,19 +2100,16 @@ public final class ChatPanel {
         }
         final ToolPolicy policy = new ToolPolicy().excludeUnused(PRUNE_AFTER_IDLE_RUNS);
         final Set<String> reserved = new LinkedHashSet<>();
-        boolean localWrites = false;
         for(final IToolExecutor tool : theLocalTools) {
             reserved.add(tool.getName());
-            localWrites |= "write_file".equals(tool.getName())
-                || "edit_file".equals(tool.getName());
         }
         final List<IToolExecutor> remote = new ArrayList<>();
         for(final IToolExecutor tool
             : ourMcpCatalog.tools(reserved, this::confirmRemoteCall)) {
-            if(!tool.isParallelSafe() && !localWrites) {
-                continue; // a read-only run keeps read-only remote tools only
-            }
-            if(policy.allowsIn(theMode, tool.getName())
+            // the server's own read-only declaration is the write gate here;
+            // our local writer names say nothing about remote tools, and the
+            // execute mode pairs a remote writer with its confirmation dialog
+            if(policy.allowsRemoteIn(theMode, tool.isParallelSafe())
                 && policy.allows(theProfile, tool.getName())
                 && policy.shouldOffer(ourToolUsage, tool.getName())) {
                 remote.add(tool);
@@ -2063,8 +2169,8 @@ public final class ChatPanel {
      * @return the profile step budget or the panel default
      */
     private int maxStepsFor(final AgentProfile theProfile) {
-        return theProfile != null && theProfile.getMaxSteps() > 0
-            ? theProfile.getMaxSteps() : AGENT_MAX_STEPS;
+        final int profileSteps = theProfile != null ? theProfile.getMaxSteps() : 0;
+        return AgentBudgets.forTurn(ourConfig, profileSteps);
     }
 
     /**
@@ -2185,7 +2291,8 @@ public final class ChatPanel {
      * background without further visible effects.
      */
     private void stopGeneration() {
-        if(!ourBusy || ourQuestionJob == null || ourQuestionJob.getState() == Job.NONE) {
+        if(!ourTurns.isBusy() || ourQuestionJob == null
+            || ourQuestionJob.getState() == Job.NONE) {
             return;
         }
         ourTurns.abortTurn();
@@ -2199,7 +2306,7 @@ public final class ChatPanel {
     }
 
     private void registerEscape() {
-        if(ourBusy) {
+        if(ourTurns.isBusy()) {
             // mid-generation ESC means "stop the answer", never the edit
             // pair: arming write tools under a user who is trying to halt
             // generation is the one thing this gesture must not do
@@ -2237,7 +2344,7 @@ public final class ChatPanel {
      */
     public static boolean anyBusy() {
         for(final ChatPanel panel : OUR_PANELS) {
-            if(panel.ourBusy) {
+            if(panel.ourTurns.isBusy()) {
                 return true;
             }
         }

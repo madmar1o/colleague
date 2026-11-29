@@ -47,6 +47,12 @@ public final class McpClient implements ToolBridge, AutoCloseable {
     private BufferedWriter childIn;
     private BufferedReader childOut;
     private HttpClient http;
+
+    /**
+     * Session id issued by an HTTP server in the initialize answer; sent back
+     * in every later POST because stateful servers reject unbound requests.
+     */
+    private String sessionId;
     private boolean initialized;
     private int nextId = 1;
 
@@ -122,6 +128,7 @@ public final class McpClient implements ToolBridge, AutoCloseable {
     public void close() {
         synchronized(channelLock) {
             initialized = false;
+            sessionId = null;
             if(child != null) {
                 child.destroy();
                 child = null;
@@ -229,15 +236,21 @@ public final class McpClient implements ToolBridge, AutoCloseable {
                 .build();
         }
         try {
-            final HttpRequest request = HttpRequest.newBuilder(URI.create(config.getUrl()))
+            final HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(config.getUrl()))
                 .timeout(Duration.ofMillis(RESPONSE_TIMEOUT_MS))
                 .header("Content-Type", "application/json")
-                .header("Accept", "application/json")
+                .header("Accept", "application/json");
+            if(sessionId != null) {
+                builder.header("Mcp-Session-Id", sessionId);
+            }
+            final HttpRequest request = builder
                 .POST(HttpRequest.BodyPublishers.ofString(theMessage.toString(),
                     StandardCharsets.UTF_8))
                 .build();
             final HttpResponse<String> response =
                 http.send(request, HttpResponse.BodyHandlers.ofString());
+            response.headers().firstValue("Mcp-Session-Id")
+                .ifPresent(theId -> sessionId = theId);
             if(response.statusCode() / 100 != 2) {
                 throw new McpException(SERVER_PREFIX + config.getName() + " answered HTTP "
                     + Integer.valueOf(response.statusCode()));
@@ -357,13 +370,39 @@ public final class McpClient implements ToolBridge, AutoCloseable {
         final JsonArray content = theResult.has(CONTENT) && theResult.get(CONTENT).isJsonArray()
             ? theResult.getAsJsonArray(CONTENT) : new JsonArray();
         for(final JsonElement part : content) {
-            if(part.isJsonObject() && part.getAsJsonObject().has("text")) {
-                if(text.length() > 0) {
-                    text.append('\n');
-                }
-                text.append(part.getAsJsonObject().get("text").getAsString());
+            if(!part.isJsonObject()) {
+                continue;
             }
+            final JsonObject item = part.getAsJsonObject();
+            final String piece = textPart(item);
+            if(piece == null) {
+                continue;
+            }
+            if(text.length() > 0) {
+                text.append('\n');
+            }
+            text.append(piece);
         }
         return text.toString();
+    }
+
+    /**
+     * Plain text parts carry the text directly; resource parts hide it one
+     * level deeper, inside the resource object.
+     *
+     * @param theItem one content part of a tools/call result
+     * @return the text of the part, or null when the part carries none
+     */
+    private static String textPart(final JsonObject theItem) {
+        if(theItem.has("text") && !theItem.get("text").isJsonNull()) {
+            return theItem.get("text").getAsString();
+        }
+        if(theItem.has("resource") && theItem.get("resource").isJsonObject()) {
+            final JsonObject resource = theItem.getAsJsonObject("resource");
+            if(resource.has("text") && !resource.get("text").isJsonNull()) {
+                return resource.get("text").getAsString();
+            }
+        }
+        return null;
     }
 }

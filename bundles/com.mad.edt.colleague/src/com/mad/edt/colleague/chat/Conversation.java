@@ -10,8 +10,9 @@ import com.mad.edt.colleague.llm.ChatRequest;
 import com.mad.edt.colleague.llm.ChatResult;
 import com.mad.edt.colleague.llm.ILLMProvider;
 import com.mad.edt.colleague.llm.LLMException;
-import com.mad.edt.colleague.llm.PromptTokens;
 import com.mad.edt.colleague.llm.ProviderConfig;
+import com.mad.edt.colleague.llm.PromptTokens;
+import com.mad.edt.colleague.llm.Summarizer;
 
 /**
  * Stateful conversation: keeps the message history and replays it with every
@@ -30,13 +31,21 @@ public final class Conversation {
     public static final int MAX_HISTORY_MESSAGES = 40;
 
     /**
+     * Length of the verbatim tail the message-count cap keeps. The cap is a
+     * ceiling on the size of the replayed list, so when it bites it asks for
+     * this many newest messages back; the token budget may still ask for
+     * fewer, never for more.
+     */
+    private static final int KEEP_RECENT_MESSAGES = 26;
+
+    /**
      * Share of the model window a prompt may fill before the history is
      * compacted ahead of the request. The remaining thirty percent pays for
      * the generated answer and absorbs the error of the character-based
      * token estimate: compacting exactly at the window edge would let the
      * runtime cut the oldest turns in silence.
      */
-    public static final int COMPACT_AT_PERCENT = 70;
+    public static final int COMPACT_AT_PERCENT = CompactionPolicy.TAIL_BUDGET_PERCENT;
 
     /**
      * Prefix of the per-turn workspace context message; the token estimate
@@ -51,23 +60,9 @@ public final class Conversation {
      */
     public static final String DIGEST_MARKER = "[earlier conversation compacted]";
 
-    /**
-     * How many most recent messages always stay verbatim: recent turns are
-     * what follow-up questions are built on, they are never folded away.
-     */
-    private static final int KEEP_RECENT_MESSAGES = 24;
-
-    /**
-     * Ceiling for the digest body itself: an entire working day of repeated
-     * compactions must not grow the summary back into a second full history.
-     */
-    private static final int DIGEST_MAX_CHARS = 1_800;
-
-    /** How much of one compacted message reaches a digest line. */
-    private static final int DIGEST_SNIPPET_CHARS = 120;
-
     private final ILLMProvider provider;
     private final String systemPrompt;
+    private final Summarizer summarizer;
     private final List<ChatMessage> history = new ArrayList<>();
 
     /**
@@ -76,13 +71,27 @@ public final class Conversation {
      */
     private boolean lastTurnTruncated;
 
+    private ContextSnapshot lastContextSnapshot;
+
     /**
      * @param theProvider endpoint to talk to
      * @param theSystemPrompt assistant role instructions, may be {@code null}
      */
     public Conversation(final ILLMProvider theProvider, final String theSystemPrompt) {
+        this(theProvider, theSystemPrompt, null);
+    }
+
+    /**
+     * @param theProvider endpoint to talk to
+     * @param theSystemPrompt assistant role instructions, may be {@code null}
+     * @param theSummarizer writer of the digest of folded turns,
+     *        {@code null} to keep the deterministic snippet cut
+     */
+    public Conversation(final ILLMProvider theProvider, final String theSystemPrompt,
+        final Summarizer theSummarizer) {
         provider = theProvider;
         systemPrompt = theSystemPrompt;
+        summarizer = theSummarizer;
     }
 
     /**
@@ -162,7 +171,7 @@ public final class Conversation {
                 + provider.getConfig().getId()
                 + "': pick one in the settings and save the provider");
         }
-        compactForPrompt(theContext, theQuestion);
+        final boolean compacted = compactForPrompt(theContext, theQuestion);
         final ChatRequest.Builder request = ChatRequest.builder(model);
         if(systemPrompt != null && !systemPrompt.isEmpty()) {
             request.addMessage(ChatMessage.system(systemPrompt));
@@ -205,6 +214,8 @@ public final class Conversation {
 
         rememberExchange(contextMessage, theQuestion, result.getContent());
         lastTurnTruncated = result.truncated();
+        lastContextSnapshot = measurePrompt(theContext, theQuestion, compacted,
+            result.truncated());
 
         return result.getContent()
             + String.format("%n--- %d/%d tokens, %d ms", Integer.valueOf(result.getPromptTokens()),
@@ -219,6 +230,16 @@ public final class Conversation {
      */
     public boolean wasLastTurnTruncated() {
         return lastTurnTruncated;
+    }
+
+    /**
+     * @return the context measurement of the last finished turn - prompt
+     *         estimate, threshold, window, history size, digest and
+     *         compaction/truncation marks - {@code null} while no turn has
+     *         completed in this conversation
+     */
+    public ContextSnapshot lastContextSnapshot() {
+        return lastContextSnapshot;
     }
 
     /**
@@ -312,24 +333,43 @@ public final class Conversation {
     }
 
     /**
-     * Folds the oldest turns that no longer fit the message cap into one
-     * digest message kept at the front: silently discarding them would leave
-     * the model without any trace of what the conversation was about, while
-     * the digest costs one short system message. Every later compaction
-     * merges its share into that same digest so there is always exactly one.
-     * The cap is a hard bound on the replayed list; the token threshold is
-     * checked separately with every outgoing prompt.
+     * Folds the oldest turns that no longer fit the message cap into the
+     * digest kept at the front: silently discarding them would leave the
+     * model without any trace of what the conversation was about, while the
+     * digest costs one short system message. Every later compaction merges
+     * its share into that same digest so there is always exactly one. The
+     * cap is a safety net on the size of the replayed list, not the policy:
+     * how much of the history stays verbatim is decided by the token budget
+     * alone, so a run of short turns is trimmed exactly like the dialog of
+     * long ones that fills the same window.
      */
     private void trimHistory() {
-        if(history.size() <= MAX_HISTORY_MESSAGES) {
-            return;
+        if(history.size() > MAX_HISTORY_MESSAGES) {
+            // the cap asks for an exact fold, not a floor: the token scan
+            // would happily keep more messages than the list is allowed to hold
+            foldExact(history.size() - KEEP_RECENT_MESSAGES);
         }
-        foldOldest(history.size() - KEEP_RECENT_MESSAGES);
+    }
+
+    /**
+     * Folds exactly the given prefix: used by the message-count cap, which
+     * is a ceiling on the size of the replayed list and therefore names the
+     * boundary itself instead of letting the token scan pick one.
+     *
+     * @param theFoldUntil exclusive end index of the prefix to fold
+     * @return {@code true}, the caller only asks when there is something to fold
+     */
+    private boolean foldExact(final int theFoldUntil) {
+        if(theFoldUntil <= 0) {
+            return false;
+        }
+        foldOldest(theFoldUntil);
+        return true;
     }
 
     /**
      * Rebuilds the digest before a request when the prompt estimated at the
-     * moment of sending would fill more than {@link #COMPACT_AT_PERCENT}
+     * moment of sending would fill more than {@link CompactionPolicy#TAIL_BUDGET_PERCENT}
      * percent of the model window. The estimate comes from
      * {@link PromptTokens}: the same character-length upper bound the request
      * builder uses to size the runtime window, counting the system prompt,
@@ -337,26 +377,33 @@ public final class Conversation {
      * Compacting at seventy percent leaves the rest of the window for the
      * generated answer and for the error of the character-based estimate, so
      * the runtime never has to cut the oldest turns away on its own. The
-     * oldest exchange folds first and the loop stops as soon as the prompt
-     * fits; the last exchange always stays verbatim.
+     * fold is computed once against the whole prompt, oldest exchange first,
+     * and the newest exchange always stays verbatim.
      *
      * @param theContext project/resource description attached to this turn,
      *        may be {@code null}
      * @param theQuestion question text, may be {@code null}
+     * @return {@code true} when this call folded at least one oldest
+     *         exchange into the digest before sending
      */
-    private void compactForPrompt(final String theContext, final String theQuestion) {
-        final int limit = promptTokenLimit();
-        while(estimatedPromptTokens(theContext, theQuestion) > limit) {
-            final int from = !history.isEmpty() && isDigest(history.get(0)) ? 1 : 0;
-            final int foldUntil = Math.min(history.size() - 2, from + 2);
-            if(foldUntil <= from) {
-                // only the last exchange is left: the question or the
-                // attached context alone exceeds the threshold, folding
-                // cannot make this request any smaller
-                return;
-            }
-            foldOldest(foldUntil);
+    private boolean compactForPrompt(final String theContext, final String theQuestion) {
+        if(estimatedPromptTokens(theContext, theQuestion) <= promptTokenLimit()) {
+            return false;
         }
+        final StringBuilder pending = new StringBuilder();
+        if(systemPrompt != null) {
+            pending.append(systemPrompt);
+        }
+        if(theContext != null && !theContext.isEmpty()) {
+            pending.append(CONTEXT_PREFIX).append(theContext);
+        }
+        if(theQuestion != null) {
+            pending.append(theQuestion);
+        }
+        // one exchange at least: a prompt that is over budget while its
+        // tail already fits can only be shrunk by folding the digest too
+        return foldToBudget(Integer.valueOf(pending.length()),
+            history.size() % 2 == 0 && isDigest(history.get(0)) ? 3 : 2);
     }
 
     /**
@@ -366,10 +413,18 @@ public final class Conversation {
      *         a window
      */
     private int promptTokenLimit() {
+        return CompactionPolicy.tokenBudget(effectiveWindowTokens());
+    }
+
+    /**
+     * @return the context window the prompt is budgeted against: the one the
+     *         provider declares, or the conservative local default when it
+     *         declares none
+     */
+    private int effectiveWindowTokens() {
         final int window = provider != null && provider.getConfig() != null
             ? provider.getConfig().getContextWindowTokens() : 0;
-        final int effectiveWindow = window > 0 ? window : ProviderConfig.DEFAULT_LOCAL_CONTEXT_TOKENS;
-        return effectiveWindow * COMPACT_AT_PERCENT / 100;
+        return window > 0 ? window : ProviderConfig.DEFAULT_LOCAL_CONTEXT_TOKENS;
     }
 
     /**
@@ -393,43 +448,89 @@ public final class Conversation {
     }
 
     /**
+     * Measures what the finished turn actually sent after all the shaping,
+     * compaction included, so the panel can show the user the numbers behind
+     * a possible "the chat forgot".
+     *
+     * @param theContext turn's workspace context, may be {@code null}
+     * @param theQuestion question text
+     * @param theCompacted whether this turn folded older exchanges
+     * @param theRuntimeTruncated whether the runtime cut the prompt on its own
+     * @return the snapshot describing this turn
+     */
+    private ContextSnapshot measurePrompt(final String theContext, final String theQuestion,
+        final boolean theCompacted, final boolean theRuntimeTruncated) {
+        return new ContextSnapshot(estimatedPromptTokens(theContext, theQuestion),
+            promptTokenLimit(), effectiveWindowTokens(), history.size(),
+            !history.isEmpty() && isDigest(history.get(0)), theCompacted, theRuntimeTruncated);
+    }
+
+    /**
      * Folds the history prefix down to the given exclusive end index into
      * one digest message kept at the front, merging any earlier digest, so
      * there is always exactly one digest and the retained tail stays
-     * verbatim.
+     * verbatim. The digest is written by the {@link Summarizer} port when
+     * one is wired in; its failure, or the absence of one, falls back to the
+     * deterministic snippet cut rather than dropping the folded turns. The
+     * swap is atomic: the history keeps its old shape until the new digest
+     * text exists, and a summarization is never triggered by a summarization.
      *
      * @param theFoldUntil exclusive index the prefix is folded up to, at
      *        least one and at most the history size
      */
     private void foldOldest(final int theFoldUntil) {
-        final StringBuilder body = new StringBuilder();
-        int from = 0;
-        if(isDigest(history.get(0))) {
-            // an earlier digest joins the fold: its notes carry over into
-            // the new one instead of a second digest stacking up
-            body.append(digestBody(history.get(0))).append('\n');
-            from = 1;
+        final int from = isDigest(history.get(0)) ? 1 : 0;
+        final String oldBody = from == 1 ? digestBody(history.get(0)) : "";
+        final List<ChatMessage> folded = List.copyOf(history.subList(from, theFoldUntil));
+        final int budget = digestBodyBudgetChars();
+        String body;
+        try {
+            body = summarizer == null ? null : summarizer.summarize(oldBody, folded, budget);
+        } catch (final Exception ex) {
+            // a digest writer that is down must not cost the user the answer
+            // they asked for: the deterministic cut is still a memory of the
+            // folded turns, only a blunter one
+            body = null;
         }
-        for(int index = from; index < theFoldUntil; index++) {
-            final ChatMessage message = history.get(index);
-            final String label;
-            if(ChatMessage.ROLE_USER.equals(message.getRole())) {
-                label = "Q: ";
-            } else if(ChatMessage.ROLE_ASSISTANT.equals(message.getRole())) {
-                label = "A: ";
-            } else {
-                // per-turn context notes are re-attached every turn anyway,
-                // folding them into the digest would only repeat noise
-                continue;
-            }
-            body.append(label).append(snippet(message.getContent())).append('\n');
+        if(body == null || body.isBlank()) {
+            body = CompactionPolicy.fallbackDigestBody(oldBody, folded, budget);
         }
         // the old digest (index 0) is cleared with the fold too: its notes
         // already went into body, and re-inserting at index 0 keeps exactly
         // one digest at the front
         history.subList(0, theFoldUntil).clear();
-        history.add(0, ChatMessage.system(DIGEST_MARKER + "\n"
-            + ContextBudget.trimMiddle(body.toString().strip(), DIGEST_MAX_CHARS)));
+        history.add(0, ChatMessage.system(DIGEST_MARKER + "\n" + body.strip()));
+    }
+
+    /**
+     * @return the character ceiling for one digest body at the window this
+     *         conversation is budgeted against
+     */
+    private int digestBodyBudgetChars() {
+        return CompactionPolicy.digestBudgetChars(effectiveWindowTokens());
+    }
+
+    /**
+     * Folds as little of the oldest history as the token budget demands: the
+     * verbatim tail is the longest run of whole exchanges that still fits, so
+     * the conversation keeps the memory it can afford and no more, and never
+     * less than the caller's floor asks for.
+     *
+     * @param theHistory history as it stands
+     * @param thePendingChars characters that will travel with the replayed
+     *        history, may be {@code null}
+     * @param theMinFoldUntil smallest index that must fold: one exchange when
+     *        the prompt is over budget while the tail already fits
+     * @return {@code true} when at least one oldest exchange was folded
+     */
+    private boolean foldToBudget(final Integer thePendingChars, final int theMinFoldUntil) {
+        final int foldUntil = CompactionPolicy.foldUntilIndex(history,
+            effectiveWindowTokens(), thePendingChars, theMinFoldUntil);
+        if(foldUntil <= 0) {
+            return false;
+        }
+        foldOldest(foldUntil);
+        return true;
     }
 
     private static boolean isDigest(final ChatMessage theMessage) {
@@ -440,11 +541,5 @@ public final class Conversation {
     private static String digestBody(final ChatMessage theDigest) {
         final int lineEnd = theDigest.getContent().indexOf('\n');
         return lineEnd < 0 ? "" : theDigest.getContent().substring(lineEnd + 1);
-    }
-
-    private static String snippet(final String theContent) {
-        final String flattened = theContent.strip().replaceAll("\\s*[\r\n]+\\s*", " ");
-        return flattened.length() <= DIGEST_SNIPPET_CHARS ? flattened
-            : flattened.substring(0, DIGEST_SNIPPET_CHARS) + "...";
     }
 }

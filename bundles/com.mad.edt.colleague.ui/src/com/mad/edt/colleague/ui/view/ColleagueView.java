@@ -54,6 +54,7 @@ import com.mad.edt.colleague.llm.LLMProviderFactory;
 import com.mad.edt.colleague.llm.LLMSettings;
 import com.mad.edt.colleague.llm.ProviderConfig;
 import com.mad.edt.colleague.mcp.McpCatalog;
+import com.mad.edt.colleague.settings.AgentConfig;
 import com.mad.edt.colleague.skills.SkillDefinition;
 import com.mad.edt.colleague.skills.SkillLoader;
 import com.mad.edt.colleague.skills.SkillRegistry;
@@ -946,6 +947,17 @@ public class ColleagueView extends ViewPart {
     }
 
     /**
+     * Returns the agent config file of the first open project, whether or not
+     * it exists; the same project pick as
+     * {@link #colleagueDirectoryForWriting(String)}.
+     *
+     * @return the config file, {@code null} when no project is open
+     */
+    private java.io.File configFile() {
+        return colleagueDirectoryForWriting(AgentConfig.FILE_NAME);
+    }
+
+    /**
      * Writes the seed agent into the first open project while the catalog is
      * still empty. The seed ships as an ordinary profile file inside this
      * bundle ({@code seed/agents/}), so its text is reviewable in the repository
@@ -1375,6 +1387,7 @@ public class ColleagueView extends ViewPart {
         panel.attachTranscriptStore(transcriptStore(), theContact.getKey());
         panel.setMcpCatalog(ourMcpCatalog);
         panel.setSkillSupplier(this::skillCatalog);
+        panel.setConfigFile(configFile());
         panel.setCommandSupplier(this::commandsCatalog);
         panel.setProfileSupplier(this::profileCatalog);
         panel.setAutoContextSupplier(this::collectAutoContext);

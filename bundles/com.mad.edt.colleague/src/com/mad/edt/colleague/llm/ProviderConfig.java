@@ -31,6 +31,29 @@ public final class ProviderConfig {
      */
     public static final int MAX_LOCAL_CONTEXT_TOKENS = 16_384;
 
+    /**
+     * Smallest window a user may type in the settings form: below this a
+     * normal question with attached workspace context no longer fits, so the
+     * value is far more likely a typo than an intention.
+     */
+    public static final int MIN_USER_CONTEXT_TOKENS = 1_024;
+
+    /**
+     * Largest window a user may type in the settings form: asking a model to
+     * hold more than this is paid with memory the endpoint may not have, so
+     * the form refuses the likely typo instead of degrading every call.
+     */
+    public static final int MAX_USER_CONTEXT_TOKENS = 131_072;
+
+    /**
+     * How long a streaming endpoint may stay silent between two consecutive
+     * frames before its connection is released. The header budget of
+     * {@code readTimeoutMs} says nothing about a connection that dies
+     * mid-answer: without this guard the read loop waits forever on a gateway
+     * that stopped sending, holding the chat turn busy.
+     */
+    public static final int DEFAULT_STREAM_IDLE_MS = 60_000;
+
     private final String id;
     private final LLMProviderType type;
     private final String baseUrl;
@@ -38,6 +61,7 @@ public final class ProviderConfig {
     private final String defaultModel;
     private final int connectTimeoutMs;
     private final int readTimeoutMs;
+    private final int streamIdleTimeoutMs;
     private final String keepAlive;
     private final int contextWindowTokens;
 
@@ -55,6 +79,7 @@ public final class ProviderConfig {
         defaultModel = theBuilder.defaultModel;
         connectTimeoutMs = theBuilder.connectTimeoutMs;
         readTimeoutMs = theBuilder.readTimeoutMs;
+        streamIdleTimeoutMs = theBuilder.streamIdleTimeoutMs;
         keepAlive = theBuilder.keepAlive;
         contextWindowTokens = theBuilder.contextWindowTokens;
     }
@@ -106,6 +131,14 @@ public final class ProviderConfig {
      */
     public int getReadTimeoutMs() {
         return readTimeoutMs;
+    }
+
+    /**
+     * @return allowed silence between two streamed frames in milliseconds;
+     *         a non-positive value disables the stream watchdog
+     */
+    public int getStreamIdleTimeoutMs() {
+        return streamIdleTimeoutMs;
     }
 
     /**
@@ -182,6 +215,58 @@ public final class ProviderConfig {
     }
 
     /**
+     * The window a provider type starts with when the user never typed one:
+     * a local runtime gets the ready-window default because it silently
+     * trims to its own tiny one otherwise, a gateway takes the whole message
+     * list as sent and needs no window until the user names its real one.
+     *
+     * @param theType endpoint protocol
+     * @return window in tokens, {@code 0} when the option is never sent
+     */
+    public static int defaultContextWindowTokens(final LLMProviderType theType) {
+        return theType == LLMProviderType.OLLAMA ? DEFAULT_LOCAL_CONTEXT_TOKENS : 0;
+    }
+
+    /**
+     * Turns the free-text window field of the settings form into a token
+     * count: the only place the user's number is understood, so the form and
+     * the store cannot drift into disagreeing ranges. An empty or blank
+     * field, and an explicit zero, mean "keep the default of the type".
+     *
+     * @param theText raw field text, {@code null} when the field is absent
+     * @return tokens to configure, {@code 0} for "type default"
+     * @throws IllegalArgumentException when the text is not a whole number
+     *         inside {@link #MIN_USER_CONTEXT_TOKENS}..
+     *         {@link #MAX_USER_CONTEXT_TOKENS}
+     */
+    public static int parseUserContextWindowTokens(final String theText) {
+        if(theText == null || theText.isBlank()) {
+            return 0;
+        }
+        final int tokens;
+        try {
+            tokens = Integer.parseInt(theText.trim());
+        } catch(final NumberFormatException ex) {
+            throw new IllegalArgumentException(userWindowRangeText(), ex);
+        }
+        if(tokens == 0) {
+            return 0;
+        }
+        if(tokens < MIN_USER_CONTEXT_TOKENS || tokens > MAX_USER_CONTEXT_TOKENS) {
+            throw new IllegalArgumentException(userWindowRangeText());
+        }
+        return tokens;
+    }
+
+    /**
+     * @return the range text shown when the typed window is refused
+     */
+    private static String userWindowRangeText() {
+        return "context window must be a whole number from " + MIN_USER_CONTEXT_TOKENS
+            + " to " + MAX_USER_CONTEXT_TOKENS + " tokens (0 keeps the type default)";
+    }
+
+    /**
      * @param theId provider identifier
      * @return a new builder
      */
@@ -204,6 +289,7 @@ public final class ProviderConfig {
         private String defaultModel;
         private int connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS;
         private int readTimeoutMs = DEFAULT_READ_TIMEOUT_MS;
+        private int streamIdleTimeoutMs = DEFAULT_STREAM_IDLE_MS;
         private String keepAlive;
         private int contextWindowTokens;
 
@@ -216,8 +302,7 @@ public final class ProviderConfig {
                 ? DEFAULT_LOCAL_KEEP_ALIVE : null;
             // only a local runtime silently trims the prompt to its own tiny
             // default window; gateways take the whole message list as sent
-            contextWindowTokens = theType == LLMProviderType.OLLAMA
-                ? DEFAULT_LOCAL_CONTEXT_TOKENS : 0;
+            contextWindowTokens = defaultContextWindowTokens(theType);
         }
 
         /**
@@ -262,6 +347,16 @@ public final class ProviderConfig {
          */
         public Builder readTimeoutMs(final int theTimeoutMs) {
             readTimeoutMs = theTimeoutMs;
+            return this;
+        }
+
+        /**
+         * @param theIdleMs allowed silence between two streamed frames in
+         *        milliseconds; a non-positive value disables the watchdog
+         * @return this builder
+         */
+        public Builder streamIdleTimeoutMs(final int theIdleMs) {
+            streamIdleTimeoutMs = theIdleMs;
             return this;
         }
 

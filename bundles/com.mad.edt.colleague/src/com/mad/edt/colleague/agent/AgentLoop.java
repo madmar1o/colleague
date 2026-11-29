@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
 
+import com.mad.edt.colleague.ColleagueLog;
 import com.mad.edt.colleague.llm.ChatMessage;
 import com.mad.edt.colleague.llm.ChatRequest;
 import com.mad.edt.colleague.llm.ChatResult;
@@ -14,6 +15,7 @@ import com.mad.edt.colleague.llm.ILLMProvider;
 import com.mad.edt.colleague.llm.LLMException;
 import com.mad.edt.colleague.llm.ToolCall;
 import com.mad.edt.colleague.llm.ToolSpec;
+import com.mad.edt.colleague.settings.AgentConfig;
 
 /**
  * ReAct-style loop: send conversation plus advertised tools to the model,
@@ -23,14 +25,22 @@ import com.mad.edt.colleague.llm.ToolSpec;
 public final class AgentLoop {
 
     /**
-     * Round-trips one task gets by default. Twelve, not eight: a reasoning
-     * local model spends two or three calls just to locate the files a task
-     * names, and at eight the budget dies before the interesting half of the
-     * work starts. The ceiling costs nothing early - a model that answers
-     * soon pays only for the rounds it used.
+     * Round-trips one task gets when nobody configures a budget. The real
+     * limit comes from {@code .colleague/config.yml} and is passed in by the
+     * caller; this is the fallback for plain runs. Twelve, not eight: a
+     * reasoning local model spends two or three calls just to locate the
+     * files a task names, and at eight the budget dies before the
+     * interesting half of the work starts. The ceiling costs nothing early -
+     * a model that answers soon pays only for the rounds it used.
      */
-    private static final int DEFAULT_MAX_STEPS = 12;
-    private static final int MAX_TOOL_RESULT_CHARS = 4_000;
+    private static final int DEFAULT_MAX_STEPS = AgentConfig.DEFAULT_MAX_STEPS;
+
+    /**
+     * Semantics of the {@code theMaxSteps} constructor argument: a negative
+     * value means no step budget, the loop runs until the model answers, the
+     * loop guard stops it, or the turn is cancelled.
+     */
+    public static final int UNLIMITED_STEPS = -1;
 
     /**
      * Generation budget one round-trip gets: reasoning-capable local models
@@ -55,8 +65,17 @@ public final class AgentLoop {
     private final Map<String, IToolExecutor> executors;
     private final String model;
     private final int maxSteps;
+    private final int toolResultChars;
     private final CancellationFlag cancellation;
     private final AgentObserver observer;
+    private final LoopGuard guard;
+    /**
+     * Verdict the guard reached over the last tool round, carried out of
+     * runToolRound through this field: the loop is single-threaded per turn,
+     * and the concurrent path records calls on the worker threads only for
+     * the results, never for the guard.
+     */
+    private LoopGuard.Verdict ourCallVerdict = LoopGuard.Verdict.none();
 
     /**
      * @param theProvider model endpoint
@@ -94,15 +113,77 @@ public final class AgentLoop {
     public AgentLoop(final ILLMProvider theProvider, final List<IToolExecutor> theTools,
         final String theModel, final int theMaxSteps, final CancellationFlag theCancellation,
         final AgentObserver theObserver) {
+        this(theProvider, theTools, theModel, theMaxSteps, theCancellation, theObserver,
+            (LoopGuard) null, (AgentConfig) null);
+    }
+
+    /**
+     * @param theProvider model endpoint
+     * @param theTools callable tools, name-collisions keep the last one
+     * @param theModel model to use, {@code null} for the provider default
+     * @param theMaxSteps budget of model round-trips, {@code <= 0} for the default
+     * @param theCancellation shared stop flag: the loop aborts between steps
+     *            and every model round-trip carries it
+     * @param theObserver step trace listener, {@code null} for no listening
+     * @param theLoopGuard looping detector for this turn, {@code null} for the
+     *            config defaults; one guard belongs to one turn
+     */
+    public AgentLoop(final ILLMProvider theProvider, final List<IToolExecutor> theTools,
+        final String theModel, final int theMaxSteps, final CancellationFlag theCancellation,
+        final AgentObserver theObserver, final LoopGuard theLoopGuard) {
+        this(theProvider, theTools, theModel, theMaxSteps, theCancellation, theObserver,
+            theLoopGuard, (AgentConfig) null);
+    }
+
+    /**
+     * @param theProvider model endpoint
+     * @param theTools callable tools, name-collisions keep the last one
+     * @param theModel model to use, {@code null} for the provider default
+     * @param theMaxSteps budget of model round-trips: {@code > 0} exact budget,
+     *            {@code == 0} default, {@code < 0} unlimited
+     * @param theCancellation shared stop flag: the loop aborts between steps
+     *            and every model round-trip carries it
+     * @param theObserver step trace listener, {@code null} for no listening
+     * @param theConfig agent limits snapshot, {@code null} for shipped defaults;
+     *            supplies tool-result cut and loop-guard thresholds when the
+     *            guard is not given explicitly
+     */
+    public AgentLoop(final ILLMProvider theProvider, final List<IToolExecutor> theTools,
+        final String theModel, final int theMaxSteps, final CancellationFlag theCancellation,
+        final AgentObserver theObserver, final AgentConfig theConfig) {
+        this(theProvider, theTools, theModel, theMaxSteps, theCancellation, theObserver,
+            null, theConfig);
+    }
+
+    /**
+     * @param theProvider model endpoint
+     * @param theTools callable tools, name-collisions keep the last one
+     * @param theModel model to use, {@code null} for the provider default
+     * @param theMaxSteps budget of model round-trips: {@code > 0} exact budget,
+     *            {@code == 0} default, {@code < 0} unlimited
+     * @param theCancellation shared stop flag: the loop aborts between steps
+     *            and every model round-trip carries it
+     * @param theObserver step trace listener, {@code null} for no listening
+     * @param theLoopGuard looping detector for this turn, {@code null} to build
+     *            one from the config
+     * @param theConfig agent limits snapshot, {@code null} for shipped defaults
+     */
+    public AgentLoop(final ILLMProvider theProvider, final List<IToolExecutor> theTools,
+        final String theModel, final int theMaxSteps, final CancellationFlag theCancellation,
+        final AgentObserver theObserver, final LoopGuard theLoopGuard,
+        final AgentConfig theConfig) {
         provider = theProvider;
         executors = new LinkedHashMap<>();
         for(final IToolExecutor executor : theTools) {
             executors.put(executor.getName(), executor);
         }
         model = theModel;
-        maxSteps = theMaxSteps > 0 ? theMaxSteps : DEFAULT_MAX_STEPS;
+        maxSteps = resolveMaxSteps(theMaxSteps);
+        final AgentConfig config = theConfig == null ? AgentConfig.defaults() : theConfig;
+        toolResultChars = config.toolResultChars();
         cancellation = theCancellation == null ? new CancellationFlag() : theCancellation;
         observer = theObserver == null ? AgentObserver.NOOP : theObserver;
+        guard = theLoopGuard != null ? theLoopGuard : LoopGuard.fromConfig(config);
     }
 
     /**
@@ -148,12 +229,42 @@ public final class AgentLoop {
             final ChatResult result = runRound(attempt, steps);
             if(!result.wantsToolCall()) {
                 observer.onRound(steps[0], 0);
+                final LoopGuard.Verdict verdict = guard.recordAnswer(result.getContent());
+                if(verdict.action() == LoopGuard.Verdict.Action.STOP) {
+                    ColleagueLog.info("[colleague] loop guard stopped the turn: " + verdict.text());
+                    // the turn was stopped for looping, not for spending the
+                    // budget: the guard's own explanation goes to the user,
+                    // and the conversation travels with the answer so the
+                    // caller can offer a continuation over exactly this history
+                    return new AgentAnswer(verdict.text(), steps[0], executed, false, messages);
+                }
+                if(verdict.action() == LoopGuard.Verdict.Action.NUDGE) {
+                    ColleagueLog.info("[colleague] loop guard nudged the turn: " + verdict.text());
+                    // the model answered exactly as before: the nudge belongs
+                    // to the carried conversation, whether the turn ends
+                    // right here or gets one more round to change its mind
+                    messages.add(ChatMessage.user(verdict.text()));
+                    continue;
+                }
                 return new AgentAnswer(finalText(result), steps[0], executed, true);
             }
             observer.onRound(steps[0], result.getToolCalls().size());
 
             messages.add(ChatMessage.assistantToolCalls(result.getContent(), result.getToolCalls()));
             executed += runToolRound(result.getToolCalls(), steps[0], messages);
+
+            // one round-trip, one verdict: the strongest of what the calls and
+            // the idleness of the round earned
+            final LoopGuard.Verdict verdict = strongest(ourCallVerdict, guard.endRound());
+            ourCallVerdict = LoopGuard.Verdict.none();
+            if(verdict.action() == LoopGuard.Verdict.Action.STOP) {
+                ColleagueLog.info("[colleague] loop guard stopped the turn: " + verdict.text());
+                return new AgentAnswer(verdict.text(), steps[0], executed, false, messages);
+            }
+            if(verdict.action() == LoopGuard.Verdict.Action.NUDGE) {
+                ColleagueLog.info("[colleague] loop guard nudged the turn: " + verdict.text());
+                messages.add(ChatMessage.user(verdict.text()));
+            }
         }
         // the budget died mid-work: the closing round-trip turns the
         // executed-but-unanswered tool results into a summary the user can
@@ -202,6 +313,25 @@ public final class AgentLoop {
             result = repairEmptyTurn(theAttempt);
         }
         return result;
+    }
+
+    /**
+     * Resolves the max-steps argument to the internal budget. Zero means the
+     * shipped default; a negative value means unlimited and is mapped to a
+     * large ceiling so the loop still terminates on cancellation or the loop
+     * guard instead of spinning on integer overflow.
+     *
+     * @param theMaxSteps configured round-trip budget
+     * @return positive internal round-trip limit
+     */
+    private static int resolveMaxSteps(final int theMaxSteps) {
+        if(theMaxSteps == 0) {
+            return DEFAULT_MAX_STEPS;
+        }
+        if(theMaxSteps < 0) {
+            return Integer.MAX_VALUE / 4;
+        }
+        return theMaxSteps;
     }
 
     /**
@@ -359,6 +489,7 @@ public final class AgentLoop {
             observer.onToolCall(theStep, call.getName(), call.getArgumentsJson(), toolResult,
                 (System.nanoTime() - startedAt) / 1_000_000);
             theMessages.add(ChatMessage.toolResult(call.getId(), truncate(toolResult)));
+            noteCall(call);
         }
         return theCalls.size();
     }
@@ -429,8 +560,46 @@ public final class AgentLoop {
             observer.onToolCall(theStep, call.getName(), call.getArgumentsJson(), toolResult,
                 elapsedMs[index]);
             theMessages.add(ChatMessage.toolResult(call.getId(), truncate(toolResult)));
+            noteCall(call);
         }
         return theCalls.size();
+    }
+
+    /**
+     * Hands one executed call to the loop guard and keeps the strongest verdict for
+     * the caller of the round.
+     *
+     * @param theCall the call as the model emitted it
+     */
+    private void noteCall(final ToolCall theCall) {
+        final IToolExecutor executor = executors.get(theCall.getName());
+        final boolean executorSaysSo = executor != null && executor.changesState();
+        final LoopGuard.Verdict verdict = guard.recordCall(theCall,
+            LoopGuard.changesWorkspace(theCall.getName(), executorSaysSo));
+        ourCallVerdict = strongest(ourCallVerdict, verdict);
+    }
+
+    /**
+     * Keeps the stronger of two verdicts: a stop is never replaced, a nudge is
+     * only replaced by a stop. Several tool calls of one round-trip each get
+     * their own verdict, and the round is judged by the strongest of them.
+     *
+     * @param theFirst one verdict, may be {@code NONE}
+     * @param theSecond the other verdict, may be {@code NONE}
+     * @return the verdict the round acts on
+     */
+    private static LoopGuard.Verdict strongest(final LoopGuard.Verdict theFirst,
+        final LoopGuard.Verdict theSecond) {
+        if(theFirst.action() == LoopGuard.Verdict.Action.STOP) {
+            return theFirst;
+        }
+        if(theSecond.action() == LoopGuard.Verdict.Action.STOP) {
+            return theSecond;
+        }
+        if(theFirst.action() == LoopGuard.Verdict.Action.NUDGE) {
+            return theFirst;
+        }
+        return theSecond;
     }
 
     /**
@@ -470,13 +639,13 @@ public final class AgentLoop {
         return configured;
     }
 
-    private static String truncate(final String theText) {
+    private String truncate(final String theText) {
         if(theText == null) {
             return "";
         }
-        if(theText.length() <= MAX_TOOL_RESULT_CHARS) {
+        if(theText.length() <= toolResultChars) {
             return theText;
         }
-        return theText.substring(0, MAX_TOOL_RESULT_CHARS) + "...[truncated]";
+        return theText.substring(0, toolResultChars) + "...[truncated]";
     }
 }

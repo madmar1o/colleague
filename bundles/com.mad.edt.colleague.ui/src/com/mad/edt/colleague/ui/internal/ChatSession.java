@@ -4,10 +4,12 @@ import java.util.List;
 import java.util.function.Consumer;
 
 import com.mad.edt.colleague.chat.Conversation;
+import com.mad.edt.colleague.chat.ContextSnapshot;
 import com.mad.edt.colleague.llm.CancellationFlag;
 import com.mad.edt.colleague.llm.ChatMessage;
 import com.mad.edt.colleague.llm.ILLMProvider;
 import com.mad.edt.colleague.llm.LLMException;
+import com.mad.edt.colleague.llm.ProviderSummarizer;
 
 /**
  * UI-side handle onto one contact's conversation. The conversation rules -
@@ -24,7 +26,8 @@ public final class ChatSession {
      * @param theSystemPrompt assistant role instructions, may be {@code null}
      */
     public ChatSession(final ILLMProvider theProvider, final String theSystemPrompt) {
-        conversation = new Conversation(theProvider, theSystemPrompt);
+        conversation = new Conversation(theProvider, theSystemPrompt,
+            new ProviderSummarizer(theProvider));
     }
 
     /**
@@ -103,6 +106,15 @@ public final class ChatSession {
      */
     public boolean wasLastTurnTruncated() {
         return conversation.wasLastTurnTruncated();
+    }
+
+    /**
+     * @return the context measurement of the last finished turn, {@code null}
+     *         while no turn has completed; the panel shows it in the status
+     *         line so the user can see how full the prompt was
+     */
+    public ContextSnapshot lastContextSnapshot() {
+        return conversation.lastContextSnapshot();
     }
 
     /**

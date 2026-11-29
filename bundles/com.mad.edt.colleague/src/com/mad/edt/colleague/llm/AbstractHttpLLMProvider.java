@@ -151,9 +151,79 @@ abstract class AbstractHttpLLMProvider implements ILLMProvider {
         if(response.getStatus() < 200 || response.getStatus() >= 300) {
             throw streamFailure(response);
         }
-        try (java.util.stream.Stream<String> lines = response.lines()) {
-            lines.forEach(line -> acceptFrame(line, theCancellation, theOnEvent));
+        final int idleMs = config.getStreamIdleTimeoutMs();
+        final java.util.concurrent.atomic.AtomicLong lastFrameAt =
+            new java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis());
+        final java.util.concurrent.atomic.AtomicBoolean idleFired =
+            new java.util.concurrent.atomic.AtomicBoolean();
+        final Thread watchdog = startIdleWatchdog(idleMs, lastFrameAt, idleFired, response);
+        try {
+            try (java.util.stream.Stream<String> lines = response.lines()) {
+                lines.forEach(line -> {
+                    lastFrameAt.set(System.currentTimeMillis());
+                    acceptFrame(line, theCancellation, theOnEvent);
+                });
+            }
+            if(idleFired.get()) {
+                throw new LLMException("Endpoint " + config.getBaseUrl() + thePath
+                    + " sent no data for " + idleMs + " ms — the stream was closed");
+            }
+        } catch (final TurnCancelledException ex) {
+            throw ex;
+        } catch (final RuntimeException ex) {
+            if(idleFired.get()) {
+                throw new LLMException("Endpoint " + config.getBaseUrl() + thePath
+                    + " sent no data for " + idleMs + " ms — the stream was closed", ex);
+            }
+            throw new LLMException("stream read from " + config.getBaseUrl() + thePath
+                + " failed: " + ex.getMessage(), ex);
+        } finally {
+            if(watchdog != null) {
+                watchdog.interrupt();
+            }
         }
+    }
+
+    /**
+     * Watches the silence of a live stream: when the endpoint goes quiet
+     * longer than the idle budget, the latch is set and the connection is
+     * released so the blocked read loop unwinds instead of holding the chat
+     * turn busy until the header budget would expire.
+     *
+     * @param theIdleMs allowed silence between frames in milliseconds,
+     *        a non-positive value disables the watchdog
+     * @param theLastFrameAt timestamp of the last observed frame
+     * @param theIdleFired latch set when the budget ran out
+     * @param theResponse stream to release
+     * @return the running watchdog thread, {@code null} when disabled
+     */
+    private static Thread startIdleWatchdog(final int theIdleMs,
+        final java.util.concurrent.atomic.AtomicLong theLastFrameAt,
+        final java.util.concurrent.atomic.AtomicBoolean theIdleFired,
+        final HttpCallResult theResponse) {
+        if(theIdleMs <= 0) {
+            return null;
+        }
+        final Thread watchdog = new Thread(() -> {
+            while(!theIdleFired.get() && !Thread.currentThread().isInterrupted()) {
+                if(System.currentTimeMillis() - theLastFrameAt.get() >= theIdleMs) {
+                    theIdleFired.set(true);
+                    ColleagueLog.info("[colleague] live stream went silent over "
+                        + theIdleMs + " ms — closing the connection");
+                    theResponse.close();
+                    return;
+                }
+                try {
+                    Thread.sleep(100);
+                } catch (final InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+        }, "colleague-stream-watchdog");
+        watchdog.setDaemon(true);
+        watchdog.start();
+        return watchdog;
     }
 
     /**
