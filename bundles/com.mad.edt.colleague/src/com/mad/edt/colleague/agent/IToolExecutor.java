@@ -19,6 +19,16 @@ public interface IToolExecutor {
     }
 
     /**
+     * @return whether running this tool can change the workspace: writes,
+     *         edits and board moves report {@code true}, readers and
+     *         searches {@code false}. The loop guard counts rounds without a
+     *         state change to tell a stalling turn from a working one.
+     */
+    default boolean changesState() {
+        return false;
+    }
+
+    /**
      * @return tool name, matches the name advertised to the model
      */
     String getName();

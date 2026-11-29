@@ -100,13 +100,25 @@ class AgentLoopBudgetTest {
         return new ChatResult(theText, null, "stub", "stop", 1, 1, List.of());
     }
 
+    /**
+     * A guard that never fires. These tests probe the step budget itself, and
+     * the scripted rounds repeat one identical call on purpose; the loop
+     * guard would end such turns long before the budget, so the budget tests
+     * switch it off and leave the guard to its own test class.
+     *
+     * @return a guard whose thresholds can never be reached
+     */
+    private static LoopGuard guardOff() {
+        return new LoopGuard(0, 0, 0);
+    }
+
     @Test
     @DisplayName("a spent budget closes with one tool-free summary round-trip")
     void spentBudgetClosesWithToolFreeSummaryRound() throws Exception {
         final ScriptedProvider provider = new ScriptedProvider(toolRound(), toolRound(),
             textRound("done so far: two files read, deploy step left"));
         final AgentAnswer answer = new AgentLoop(provider, List.of(new StubTool()), "stub", 2,
-            new CancellationFlag()).run("sys", "task");
+            new CancellationFlag(), AgentObserver.NOOP, guardOff()).run("sys", "task");
 
         Assertions.assertEquals(3, provider.seen.size(),
             "two budgeted tool rounds plus one closing round-trip");
@@ -128,7 +140,7 @@ class AgentLoopBudgetTest {
         final ScriptedProvider provider = new ScriptedProvider(toolRound(), toolRound(),
             textRound("closing summary"));
         final AgentAnswer stopped = new AgentLoop(provider, List.of(new StubTool()), "stub", 2,
-            new CancellationFlag()).run("sys", "task");
+            new CancellationFlag(), AgentObserver.NOOP, guardOff()).run("sys", "task");
 
         // system + user + (assistant-with-call + tool result) per budgeted round
         Assertions.assertEquals(6, stopped.getConversation().size());
@@ -147,7 +159,7 @@ class AgentLoopBudgetTest {
     void defaultBudgetIsTwelveRoundTrips() throws Exception {
         final ScriptedProvider provider = new ScriptedProvider(toolRound());
         final AgentAnswer answer = new AgentLoop(provider, List.of(new StubTool()), "stub", 0,
-            new CancellationFlag()).run("sys", "task");
+            new CancellationFlag(), AgentObserver.NOOP, guardOff()).run("sys", "task");
 
         Assertions.assertEquals(12, answer.getSteps());
         Assertions.assertEquals(13, provider.seen.size(),

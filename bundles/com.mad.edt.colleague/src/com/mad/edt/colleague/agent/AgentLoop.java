@@ -14,6 +14,7 @@ import com.mad.edt.colleague.llm.ILLMProvider;
 import com.mad.edt.colleague.llm.LLMException;
 import com.mad.edt.colleague.llm.ToolCall;
 import com.mad.edt.colleague.llm.ToolSpec;
+import com.mad.edt.colleague.settings.AgentConfig;
 
 /**
  * ReAct-style loop: send conversation plus advertised tools to the model,
@@ -23,14 +24,16 @@ import com.mad.edt.colleague.llm.ToolSpec;
 public final class AgentLoop {
 
     /**
-     * Round-trips one task gets by default. Twelve, not eight: a reasoning
-     * local model spends two or three calls just to locate the files a task
-     * names, and at eight the budget dies before the interesting half of the
-     * work starts. The ceiling costs nothing early - a model that answers
-     * soon pays only for the rounds it used.
+     * Round-trips one task gets when nobody configures a budget. The real
+     * limit comes from {@code .colleague/config.yml} and is passed in by the
+     * caller; this is the fallback for plain runs. Twelve, not eight: a
+     * reasoning local model spends two or three calls just to locate the
+     * files a task names, and at eight the budget dies before the
+     * interesting half of the work starts. The ceiling costs nothing early -
+     * a model that answers soon pays only for the rounds it used.
      */
-    private static final int DEFAULT_MAX_STEPS = 12;
-    private static final int MAX_TOOL_RESULT_CHARS = 4_000;
+    private static final int DEFAULT_MAX_STEPS = AgentConfig.DEFAULT_MAX_STEPS;
+    private static final int DEFAULT_TOOL_RESULT_CHARS = AgentConfig.DEFAULT_TOOL_RESULT_CHARS;
 
     /**
      * Generation budget one round-trip gets: reasoning-capable local models
@@ -55,8 +58,17 @@ public final class AgentLoop {
     private final Map<String, IToolExecutor> executors;
     private final String model;
     private final int maxSteps;
+    private final int toolResultChars;
     private final CancellationFlag cancellation;
     private final AgentObserver observer;
+    private final LoopGuard guard;
+    /**
+     * Verdict the guard reached over the last tool round, carried out of
+     * runToolRound through this field: the loop is single-threaded per turn,
+     * and the concurrent path records calls on the worker threads only for
+     * the results, never for the guard.
+     */
+    private LoopGuard.Verdict ourCallVerdict = LoopGuard.Verdict.none();
 
     /**
      * @param theProvider model endpoint
@@ -94,6 +106,23 @@ public final class AgentLoop {
     public AgentLoop(final ILLMProvider theProvider, final List<IToolExecutor> theTools,
         final String theModel, final int theMaxSteps, final CancellationFlag theCancellation,
         final AgentObserver theObserver) {
+        this(theProvider, theTools, theModel, theMaxSteps, theCancellation, theObserver, null);
+    }
+
+    /**
+     * @param theProvider model endpoint
+     * @param theTools callable tools, name-collisions keep the last one
+     * @param theModel model to use, {@code null} for the provider default
+     * @param theMaxSteps budget of model round-trips, {@code <= 0} for the default
+     * @param theCancellation shared stop flag: the loop aborts between steps
+     *            and every model round-trip carries it
+     * @param theObserver step trace listener, {@code null} for no listening
+     * @param theLoopGuard looping detector for this turn, {@code null} for the
+     *            config defaults; one guard belongs to one turn
+     */
+    public AgentLoop(final ILLMProvider theProvider, final List<IToolExecutor> theTools,
+        final String theModel, final int theMaxSteps, final CancellationFlag theCancellation,
+        final AgentObserver theObserver, final LoopGuard theLoopGuard) {
         provider = theProvider;
         executors = new LinkedHashMap<>();
         for(final IToolExecutor executor : theTools) {
@@ -101,8 +130,10 @@ public final class AgentLoop {
         }
         model = theModel;
         maxSteps = theMaxSteps > 0 ? theMaxSteps : DEFAULT_MAX_STEPS;
+        toolResultChars = DEFAULT_TOOL_RESULT_CHARS;
         cancellation = theCancellation == null ? new CancellationFlag() : theCancellation;
         observer = theObserver == null ? AgentObserver.NOOP : theObserver;
+        guard = theLoopGuard == null ? LoopGuard.fromDefaults() : theLoopGuard;
     }
 
     /**
@@ -148,12 +179,36 @@ public final class AgentLoop {
             final ChatResult result = runRound(attempt, steps);
             if(!result.wantsToolCall()) {
                 observer.onRound(steps[0], 0);
+                final LoopGuard.Verdict verdict = guard.recordAnswer(result.getContent());
+                if(verdict.action() == LoopGuard.Verdict.Action.STOP) {
+                    // the turn was stopped for looping, not for spending the
+                    // budget: the guard's own explanation goes to the user,
+                    // and the conversation travels with the answer so the
+                    // caller can offer a continuation over exactly this history
+                    return new AgentAnswer(verdict.text(), steps[0], executed, false, messages);
+                }
+                if(verdict.action() == LoopGuard.Verdict.Action.NUDGE) {
+                    // the model answered exactly as before: the nudge belongs
+                    // to the carried conversation, whether the turn ends
+                    // right here or gets one more round to change its mind
+                    messages.add(ChatMessage.user(verdict.text()));
+                    continue;
+                }
                 return new AgentAnswer(finalText(result), steps[0], executed, true);
             }
             observer.onRound(steps[0], result.getToolCalls().size());
 
             messages.add(ChatMessage.assistantToolCalls(result.getContent(), result.getToolCalls()));
             executed += runToolRound(result.getToolCalls(), steps[0], messages);
+
+            final LoopGuard.Verdict verdict = ourCallVerdict;
+            ourCallVerdict = LoopGuard.Verdict.none();
+            if(verdict.action() == LoopGuard.Verdict.Action.STOP) {
+                return new AgentAnswer(verdict.text(), steps[0], executed, false, messages);
+            }
+            if(verdict.action() == LoopGuard.Verdict.Action.NUDGE) {
+                messages.add(ChatMessage.user(verdict.text()));
+            }
         }
         // the budget died mid-work: the closing round-trip turns the
         // executed-but-unanswered tool results into a summary the user can
@@ -359,6 +414,7 @@ public final class AgentLoop {
             observer.onToolCall(theStep, call.getName(), call.getArgumentsJson(), toolResult,
                 (System.nanoTime() - startedAt) / 1_000_000);
             theMessages.add(ChatMessage.toolResult(call.getId(), truncate(toolResult)));
+            noteCall(call);
         }
         return theCalls.size();
     }
@@ -429,8 +485,20 @@ public final class AgentLoop {
             observer.onToolCall(theStep, call.getName(), call.getArgumentsJson(), toolResult,
                 elapsedMs[index]);
             theMessages.add(ChatMessage.toolResult(call.getId(), truncate(toolResult)));
+            noteCall(call);
         }
         return theCalls.size();
+    }
+
+    /**
+     * Hands one executed call to the loop guard and keeps the verdict for
+     * the caller of the round.
+     *
+     * @param theCall the call as the model emitted it
+     */
+    private void noteCall(final ToolCall theCall) {
+        final IToolExecutor executor = executors.get(theCall.getName());
+        ourCallVerdict = guard.recordCall(theCall, executor != null && executor.changesState());
     }
 
     /**
@@ -470,13 +538,13 @@ public final class AgentLoop {
         return configured;
     }
 
-    private static String truncate(final String theText) {
+    private String truncate(final String theText) {
         if(theText == null) {
             return "";
         }
-        if(theText.length() <= MAX_TOOL_RESULT_CHARS) {
+        if(theText.length() <= toolResultChars) {
             return theText;
         }
-        return theText.substring(0, MAX_TOOL_RESULT_CHARS) + "...[truncated]";
+        return theText.substring(0, toolResultChars) + "...[truncated]";
     }
 }
