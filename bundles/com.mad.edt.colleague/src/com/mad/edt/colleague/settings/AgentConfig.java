@@ -24,7 +24,11 @@ import com.mad.edt.colleague.ext.Frontmatter;
  */
 public final class AgentConfig {
 
-    /** Rounds one agent turn may run; {@code 0} means unlimited. */
+    /**
+     * Rounds one agent turn may run when no limit is configured. A value of
+     * {@code 0} in the settings file means unlimited; a positive value is the
+     * exact budget.
+     */
     public static final int DEFAULT_MAX_STEPS = 12;
     /** Tool results longer than this are cut with a truncation notice. */
     public static final int DEFAULT_TOOL_RESULT_CHARS = 4_000;
@@ -88,6 +92,19 @@ public final class AgentConfig {
     }
 
     /**
+     * Returns a file-less snapshot with the shipped defaults. It carries no
+     * file stamp, so {@link #reloadIfChanged()} hands back the same object.
+     *
+     * @return an immutable snapshot of the shipped defaults
+     */
+    public static AgentConfig defaults() {
+        return new AgentConfig(null, null,
+            DEFAULT_MAX_STEPS, DEFAULT_TOOL_RESULT_CHARS,
+            DEFAULT_REPEAT_CALL_LIMIT, DEFAULT_REPEAT_ANSWER_LIMIT,
+            DEFAULT_IDLE_ROUNDS_LIMIT);
+    }
+
+    /**
      * Reads the settings file; a missing or unreadable file yields the
      * defaults, an unparsable value falls back to its own default.
      *
@@ -134,6 +151,9 @@ public final class AgentConfig {
      * @return the stamp, {@code null} when the file does not exist
      */
     private static FileStamp stampOf(final Path theFile) {
+        if(theFile == null) {
+            return null;
+        }
         try {
             if(!Files.isRegularFile(theFile)) {
                 return null;
