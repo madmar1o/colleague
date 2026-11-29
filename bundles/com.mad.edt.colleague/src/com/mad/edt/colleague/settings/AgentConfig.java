@@ -227,4 +227,23 @@ public final class AgentConfig {
     public int idleRoundsLimit() {
         return ourIdleRoundsLimit;
     }
+
+    /**
+     * Tells the page which file the limits came from, so a workspace with
+     * several projects can show the one settings file that actually applies.
+     *
+     * @return path of the settings file, {@code null} for a file-less snapshot
+     */
+    public Path file() {
+        return ourFile;
+    }
+
+    /**
+     * @return {@code true} when the settings file existed at load time; a
+     *         snapshot of shipped defaults without any file answers
+     *         {@code false}, as does a path that turned out to be absent
+     */
+    public boolean loaded() {
+        return ourStamp != null;
+    }
 }

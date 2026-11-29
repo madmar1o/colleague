@@ -43,6 +43,27 @@ public final class PageCatalogEvents {
      */
     public static JsonObject build(final List<CommandDefinition> theCommands,
         final SkillRegistry theSkills, final List<AgentProfile> theProfiles) {
+        return build(theCommands, theSkills, theProfiles, null);
+    }
+
+    /**
+     * Builds the {@code catalog} payload naming which profile the chat answers
+     * under, so the page can mark that contact and profile instead of keeping a
+     * pick of its own that a browser reload would lose.
+     *
+     * @param theCommands slash commands of the workspace, {@code null} for none
+     * @param theSkills project skills of the workspace, {@code null} for none
+     * @param theProfiles agent profiles of the workspace, {@code null} for none
+     * @param theActiveProfile profile the chat currently runs as; empty names
+     *            the built-in colleague, {@code null} means the caller does not
+     *            know and nothing is marked
+     * @return event payload whose profile and contact entries carry an
+     *         {@code active} flag, true for exactly one of them
+     */
+    public static JsonObject build(final List<CommandDefinition> theCommands,
+        final SkillRegistry theSkills, final List<AgentProfile> theProfiles,
+        final String theActiveProfile) {
+        final String active = theActiveProfile == null ? null : theActiveProfile.trim();
         final JsonObject payload = new JsonObject();
         final JsonArray commands = new JsonArray();
         if(theCommands != null) {
@@ -62,12 +83,13 @@ public final class PageCatalogEvents {
         if(theProfiles != null) {
             for(final AgentProfile profile : theProfiles) {
                 if(!profile.isHidden()) {
-                    profiles.add(entry(profile.getName(), profile.getDescription()));
+                    profiles.add(profileEntry(profile.getName(), profile.getDescription(),
+                        profile.getName().equals(active)));
                 }
             }
         }
         payload.add("profiles", profiles);
-        payload.add("contacts", contacts(theProfiles));
+        payload.add("contacts", contacts(theProfiles, active));
         return payload;
     }
 
@@ -120,23 +142,58 @@ public final class PageCatalogEvents {
      * empty profile name exactly like dropping the chip back to default.
      *
      * @param theProfiles agent profiles of the workspace, {@code null} for none
-     * @return ordered contact entries, each with name, label, description and mode
+     * @param theActiveProfile profile the chat runs as, {@code null} when the
+     *            caller does not know
+     * @return ordered contact entries, each with name, label, description, mode
+     *         and an {@code active} flag
      */
-    private static JsonArray contacts(final List<AgentProfile> theProfiles) {
+    private static JsonArray contacts(final List<AgentProfile> theProfiles,
+        final String theActiveProfile) {
         final JsonArray contacts = new JsonArray();
-        contacts.add(contact("", "Колега по умолчанию",
-            "обычный ассистент по проекту, без ограничений профиля", "default"));
+        final JsonObject builtIn = contact("", "Колега по умолчанию",
+            "обычный ассистент по проекту, без ограничений профиля", "default");
+        markActive(builtIn, theActiveProfile != null && theActiveProfile.isEmpty());
+        contacts.add(builtIn);
         if(theProfiles != null) {
             for(final AgentProfile profile : theProfiles) {
                 if(profile.isHidden() || profile.getMode() == AgentProfile.Mode.SUBAGENT) {
                     continue;
                 }
-                contacts.add(contact(profile.getName(), profile.getDisplayName(),
+                final JsonObject contact = contact(profile.getName(), profile.getDisplayName(),
                     profile.getDescription(),
-                    profile.getMode().name().toLowerCase(java.util.Locale.ROOT)));
+                    profile.getMode().name().toLowerCase(java.util.Locale.ROOT));
+                markActive(contact, profile.getName().equals(theActiveProfile));
+                contacts.add(contact);
             }
         }
         return contacts;
+    }
+
+    /**
+     * Says whether this entry is the one the chat currently answers as. The
+     * field is always written - the page reads one shape and marks the rail
+     * without guessing what an absent flag meant.
+     *
+     * @param theEntry payload entry to mark
+     * @param theActive {@code true} for the picked profile or contact
+     */
+    private static void markActive(final JsonObject theEntry, final boolean theActive) {
+        theEntry.addProperty("active", theActive);
+    }
+
+    /**
+     * One profile line of the chip and of the settings overlay.
+     *
+     * @param theName profile name to pick
+     * @param theDescription one-line summary, may be empty
+     * @param theActive {@code true} while the chat answers under this profile
+     * @return payload entry for the page
+     */
+    private static JsonObject profileEntry(final String theName, final String theDescription,
+        final boolean theActive) {
+        final JsonObject entry = entry(theName, theDescription);
+        markActive(entry, theActive);
+        return entry;
     }
 
     /**
