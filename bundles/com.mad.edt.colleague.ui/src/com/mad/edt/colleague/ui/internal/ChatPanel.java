@@ -1288,14 +1288,16 @@ public final class ChatPanel {
             payload.addProperty("sub", sub);
             payload.addProperty("mode", AgentMode.current().wireName());
             // one state block, so the page never has to remember on its own
-            // which profile answers, which model runs and which limits hold
-            mergeState(payload, statePayload(WEB_TRANSPORT));
+            // which profile answers, which model runs and which limits hold;
+            // the bridge in this field is the workbench tab, the mirror below
+            // is the page served over HTTP
+            mergeState(payload, statePayload(EMBEDDED_TRANSPORT));
         }
         ourBridge.push(theKind, payload);
         final PageTransport mirror = ourMirrorTransport;
         if(mirror != null) {
             mirror.push(theKind, isStateEvent(theKind)
-                ? copyWithTransport(payload, EMBEDDED_TRANSPORT) : payload);
+                ? copyWithTransport(payload, WEB_TRANSPORT) : payload);
         }
     }
 
@@ -1358,7 +1360,9 @@ public final class ChatPanel {
         if((ourBridge == null || !ourBridge.isReady()) && ourMirrorTransport == null) {
             return;
         }
-        postEvent("state", statePayload(WEB_TRANSPORT));
+        /* built for the workbench tab; postEvent rewrites the transport field
+        on the copy it hands the browser page */
+        postEvent("state", statePayload(EMBEDDED_TRANSPORT));
     }
 
     /**
