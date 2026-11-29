@@ -33,7 +33,13 @@ public final class AgentLoop {
      * a model that answers soon pays only for the rounds it used.
      */
     private static final int DEFAULT_MAX_STEPS = AgentConfig.DEFAULT_MAX_STEPS;
-    private static final int DEFAULT_TOOL_RESULT_CHARS = AgentConfig.DEFAULT_TOOL_RESULT_CHARS;
+
+    /**
+     * Semantics of the {@code theMaxSteps} constructor argument: a negative
+     * value means no step budget, the loop runs until the model answers, the
+     * loop guard stops it, or the turn is cancelled.
+     */
+    public static final int UNLIMITED_STEPS = -1;
 
     /**
      * Generation budget one round-trip gets: reasoning-capable local models
@@ -106,7 +112,8 @@ public final class AgentLoop {
     public AgentLoop(final ILLMProvider theProvider, final List<IToolExecutor> theTools,
         final String theModel, final int theMaxSteps, final CancellationFlag theCancellation,
         final AgentObserver theObserver) {
-        this(theProvider, theTools, theModel, theMaxSteps, theCancellation, theObserver, null);
+        this(theProvider, theTools, theModel, theMaxSteps, theCancellation, theObserver,
+            (LoopGuard) null, (AgentConfig) null);
     }
 
     /**
@@ -123,17 +130,59 @@ public final class AgentLoop {
     public AgentLoop(final ILLMProvider theProvider, final List<IToolExecutor> theTools,
         final String theModel, final int theMaxSteps, final CancellationFlag theCancellation,
         final AgentObserver theObserver, final LoopGuard theLoopGuard) {
+        this(theProvider, theTools, theModel, theMaxSteps, theCancellation, theObserver,
+            theLoopGuard, (AgentConfig) null);
+    }
+
+    /**
+     * @param theProvider model endpoint
+     * @param theTools callable tools, name-collisions keep the last one
+     * @param theModel model to use, {@code null} for the provider default
+     * @param theMaxSteps budget of model round-trips: {@code > 0} exact budget,
+     *            {@code == 0} default, {@code < 0} unlimited
+     * @param theCancellation shared stop flag: the loop aborts between steps
+     *            and every model round-trip carries it
+     * @param theObserver step trace listener, {@code null} for no listening
+     * @param theConfig agent limits snapshot, {@code null} for shipped defaults;
+     *            supplies tool-result cut and loop-guard thresholds when the
+     *            guard is not given explicitly
+     */
+    public AgentLoop(final ILLMProvider theProvider, final List<IToolExecutor> theTools,
+        final String theModel, final int theMaxSteps, final CancellationFlag theCancellation,
+        final AgentObserver theObserver, final AgentConfig theConfig) {
+        this(theProvider, theTools, theModel, theMaxSteps, theCancellation, theObserver,
+            null, theConfig);
+    }
+
+    /**
+     * @param theProvider model endpoint
+     * @param theTools callable tools, name-collisions keep the last one
+     * @param theModel model to use, {@code null} for the provider default
+     * @param theMaxSteps budget of model round-trips: {@code > 0} exact budget,
+     *            {@code == 0} default, {@code < 0} unlimited
+     * @param theCancellation shared stop flag: the loop aborts between steps
+     *            and every model round-trip carries it
+     * @param theObserver step trace listener, {@code null} for no listening
+     * @param theLoopGuard looping detector for this turn, {@code null} to build
+     *            one from the config
+     * @param theConfig agent limits snapshot, {@code null} for shipped defaults
+     */
+    public AgentLoop(final ILLMProvider theProvider, final List<IToolExecutor> theTools,
+        final String theModel, final int theMaxSteps, final CancellationFlag theCancellation,
+        final AgentObserver theObserver, final LoopGuard theLoopGuard,
+        final AgentConfig theConfig) {
         provider = theProvider;
         executors = new LinkedHashMap<>();
         for(final IToolExecutor executor : theTools) {
             executors.put(executor.getName(), executor);
         }
         model = theModel;
-        maxSteps = theMaxSteps > 0 ? theMaxSteps : DEFAULT_MAX_STEPS;
-        toolResultChars = DEFAULT_TOOL_RESULT_CHARS;
+        maxSteps = resolveMaxSteps(theMaxSteps);
+        final AgentConfig config = theConfig == null ? AgentConfig.defaults() : theConfig;
+        toolResultChars = config.toolResultChars();
         cancellation = theCancellation == null ? new CancellationFlag() : theCancellation;
         observer = theObserver == null ? AgentObserver.NOOP : theObserver;
-        guard = theLoopGuard == null ? LoopGuard.fromDefaults() : theLoopGuard;
+        guard = theLoopGuard != null ? theLoopGuard : LoopGuard.fromConfig(config);
     }
 
     /**
@@ -257,6 +306,25 @@ public final class AgentLoop {
             result = repairEmptyTurn(theAttempt);
         }
         return result;
+    }
+
+    /**
+     * Resolves the max-steps argument to the internal budget. Zero means the
+     * shipped default; a negative value means unlimited and is mapped to a
+     * large ceiling so the loop still terminates on cancellation or the loop
+     * guard instead of spinning on integer overflow.
+     *
+     * @param theMaxSteps configured round-trip budget
+     * @return positive internal round-trip limit
+     */
+    private static int resolveMaxSteps(final int theMaxSteps) {
+        if(theMaxSteps == 0) {
+            return DEFAULT_MAX_STEPS;
+        }
+        if(theMaxSteps < 0) {
+            return Integer.MAX_VALUE / 4;
+        }
+        return theMaxSteps;
     }
 
     /**

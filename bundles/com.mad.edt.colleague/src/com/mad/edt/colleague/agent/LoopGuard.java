@@ -105,6 +105,21 @@ public final class LoopGuard {
     }
 
     /**
+     * Builds a guard from a config snapshot.
+     *
+     * @param theConfig config snapshot, {@code null} falls back to the shipped
+     *            defaults
+     * @return a guard with thresholds taken from the config
+     */
+    public static LoopGuard fromConfig(final AgentConfig theConfig) {
+        if(theConfig == null) {
+            return fromDefaults();
+        }
+        return new LoopGuard(theConfig.repeatCallLimit(),
+            theConfig.repeatAnswerLimit(), theConfig.idleRoundsLimit());
+    }
+
+    /**
      * Records one executed tool call, deciding the state-change flag from
      * the tool name: write and edit tools change the workspace, everything
      * else is treated as observation. A caller that knows the executor's
