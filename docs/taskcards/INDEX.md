@@ -79,7 +79,7 @@
 | PP-E3 Инструменты агента find_metadata / read_metadata | done | нет | `feature/pp-e3-metadata-tools` | `docs/taskcards/PP-E3.md` | `10000000-0000-4000-8000-000000000021` |
 | PP-E4 Клик путь:строка в ответе чата открывает редактор | done | PP-P1 (мост уже умеет push), PP-E1 (не обязателен) | `feature/pp-e4-open-in-editor` | `docs/taskcards/PP-E4.md` | `10000000-0000-4000-8000-000000000022` |
 | PP-C1 Настройки агента из config.yml + защита от зацикливания | in_progress | нет | `feature/pp-c1-config-and-loop-guard` | `docs/taskcards/PP-C1.md` | `10000000-0000-4000-8000-000000000023` |
-| PP-W1 Состояние чата и настроек в веб-версии | in_progress | PP-C1 (видимость лимитов) | `feature/pp-w1-web-state-sync` | `docs/taskcards/PP-W1.md` | `10000000-0000-4000-8000-000000000024` |
+| PP-W1 Состояние чата и настроек в веб-версии | done | PP-C1 (видимость лимитов) | `feature/pp-w1-web-state-sync` | `docs/taskcards/PP-W1.md` | `10000000-0000-4000-8000-000000000024` |
 
 
 Примечание: карточки задач лежат в соответствующих feature-ветках (коммит `docs: task card ...`)
